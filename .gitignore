@@ -1,0 +1,12 @@
+# Python
+backend/.venv/
+backend/__pycache__/
+backend/**/__pycache__/
+backend/.env
+backend/data/app.db
+backend/data/settings.json
+backend/data/dicts/*.txt
+
+# Node / Frontend
+frontend/node_modules/
+frontend/dist/
