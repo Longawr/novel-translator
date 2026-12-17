@@ -8,7 +8,6 @@ import {
   ChevronRight,
   Loader2,
   Save,
-  Scissors,
   Sparkles,
 } from "lucide-react";
 import { api } from "../api/client";
@@ -18,7 +17,6 @@ import {
   CHAPTER_TYPE_ORDER,
   resolveDisplayLabelForType,
 } from "../utils/chapterType";
-import { SplitChapterModal } from "./SplitChapterModal";
 import { ConfirmDialog } from "./ui/ConfirmDialog";
 import { BTN_PRIMARY, BTN_SECONDARY, BTN_SUCCESS } from "./ui/styles";
 
@@ -63,7 +61,6 @@ export function EditorView({
   const [statusMsg, setStatusMsg] = useState("");
   const [error, setError] = useState("");
   const [pendingAction, setPendingAction] = useState<(() => void) | null>(null);
-  const [splitModalOpen, setSplitModalOpen] = useState(false);
 
   // Quick add glossary from raw text selection
   const [selectedSource, setSelectedSource] = useState("");
@@ -400,19 +397,6 @@ export function EditorView({
           </label>
           <button
             type="button"
-            disabled={translating || saving || isDirty}
-            onClick={() => setSplitModalOpen(true)}
-            title={
-              isDirty
-                ? "Hãy lưu thay đổi trước khi tách chương"
-                : "Tách chương này thành 2 chương nếu bị dính liền"
-            }
-            className={BTN_SECONDARY}
-          >
-            <Scissors className="h-3.5 w-3.5" /> Tách chương
-          </button>
-          <button
-            type="button"
             disabled={translating}
             onClick={() => void handleTranslate()}
             className={BTN_PRIMARY}
@@ -641,26 +625,6 @@ export function EditorView({
           action?.();
         }}
         onCancel={() => setPendingAction(null)}
-      />
-
-      <SplitChapterModal
-        open={splitModalOpen}
-        chapter={chapter}
-        onClose={() => setSplitModalOpen(false)}
-        onSplitSuccess={async (res) => {
-          await loadChapter(chapter.id);
-          await onChapterUpdated();
-          const notes = [
-            `Đã tách thành STT ${chapter.chapter_index} và chương mới STT ${res.new_chapter_index}.`,
-          ];
-          if (res.was_done) {
-            notes.push("Chương gốc đã dịch trước đó có thể cần dịch lại.");
-          }
-          if (res.affected_done_after > 0) {
-            notes.push(`Có ${res.affected_done_after} chương đã dịch phía sau.`);
-          }
-          setStatusMsg(notes.join(" "));
-        }}
       />
     </div>
   );

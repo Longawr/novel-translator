@@ -10,6 +10,7 @@ import {
   GripVertical,
   Loader2,
   Play,
+  Scissors,
   Search,
   Sparkles,
   Square,
@@ -22,6 +23,7 @@ import type { BatchProgressState } from "../hooks/useBatchTranslation";
 import type { ChapterSummary, Project } from "../types";
 import { CHAPTER_TYPE_META } from "../utils/chapterType";
 import { ImportPreviewModal } from "./ImportPreviewModal";
+import { SplitMergePreviewModal } from "./SplitMergePreviewModal";
 import { AlertBanner } from "./ui/AlertBanner";
 import { ConfirmDialog } from "./ui/ConfirmDialog";
 import { BTN_DANGER, BTN_PRIMARY, BTN_SECONDARY, BTN_SUCCESS } from "./ui/styles";
@@ -69,10 +71,10 @@ export function ChapterListView({
   const [importModalOpen, setImportModalOpen] = useState(false);
   const [translatingId, setTranslatingId] = useState<number | null>(null);
   const [selectedIds, setSelectedIds] = useState<Set<number>>(new Set());
+  const [selectionAnchorId, setSelectionAnchorId] = useState<number | null>(null);
   const [confirmDeleteIds, setConfirmDeleteIds] = useState<number[] | null>(null);
-  const [confirmMergeIds, setConfirmMergeIds] = useState<number[] | null>(null);
+  const [previewModalMode, setPreviewModalMode] = useState<"split" | "merge" | null>(null);
   const [deleting, setDeleting] = useState(false);
-  const [merging, setMerging] = useState(false);
   const [exportingFormat, setExportingFormat] = useState<"txt" | "epub" | null>(null);
   const [reordering, setReordering] = useState(false);
   const [dragId, setDragId] = useState<number | null>(null);
@@ -102,6 +104,8 @@ export function ChapterListView({
     setStatusFilter("all");
     setSearch("");
     setSelectedIds(new Set());
+    setSelectionAnchorId(null);
+    setPreviewModalMode(null);
     setEditingOrderId(null);
   }, [project.id]);
 
@@ -233,36 +237,13 @@ export function ChapterListView({
     try {
       const res = await api.deleteChaptersBatch(project.id, ids);
       setSelectedIds(new Set());
+      setSelectionAnchorId(null);
       setNotice(`Đã xóa ${res.deleted} chương và cập nhật lại STT.`);
       await onRefreshChapters();
     } catch (err) {
       setError(err instanceof Error ? err.message : "Lỗi xóa chương.");
     } finally {
       setDeleting(false);
-    }
-  };
-
-  const handleConfirmMerge = async () => {
-    if (!confirmMergeIds || confirmMergeIds.length < 2) return;
-    const ids = confirmMergeIds;
-    setConfirmMergeIds(null);
-    setMerging(true);
-    setError("");
-    setNotice("");
-    setContextWarning("");
-    try {
-      const res = await api.mergeChapters(project.id, ids);
-      setSelectedIds(new Set());
-      setNotice(
-        `Đã gộp ${ids.length} chương thành 1 chương${
-          res.status === "pending" ? " (đặt về trạng thái Chờ dịch để dịch đầy đủ)." : "."
-        }`,
-      );
-      await onRefreshChapters();
-    } catch (err) {
-      setError(err instanceof Error ? err.message : "Lỗi gộp chương.");
-    } finally {
-      setMerging(false);
     }
   };
 
@@ -285,24 +266,61 @@ export function ChapterListView({
   const setAllRange = () => {
     if (chapters.length === 0) return;
     setSelectedIds(new Set());
+    setSelectionAnchorId(null);
     setStartIdx(chapters[0].chapter_index);
     setEndIdx(chapters[chapters.length - 1].chapter_index);
   };
 
+  const selectedChaptersOrdered = useMemo(
+    () => chapters.filter((ch) => selectedIds.has(ch.id)),
+    [chapters, selectedIds],
+  );
+
+  const hasTranslatingSelected = useMemo(
+    () => selectedChaptersOrdered.some((ch) => ch.status === "translating"),
+    [selectedChaptersOrdered],
+  );
+
   const allFilteredSelected =
     filteredChapters.length > 0 && filteredChapters.every((ch) => selectedIds.has(ch.id));
 
-  const toggleSelectAllFiltered = () => {
-    setSelectedIds((prev) => {
-      const next = new Set(prev);
-      if (allFilteredSelected) {
-        for (const ch of filteredChapters) next.delete(ch.id);
-      } else {
-        for (const ch of filteredChapters) next.add(ch.id);
-      }
-      return next;
-    });
+  const selectAllFiltered = () => {
+    setSelectedIds(new Set(filteredChapters.map((ch) => ch.id)));
+    if (filteredChapters.length > 0) {
+      setSelectionAnchorId(filteredChapters[0].id);
+    }
   };
+
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (importModalOpen || previewModalMode !== null || confirmDeleteIds !== null) return;
+      const active = document.activeElement;
+      if (
+        active &&
+        (active.tagName === "INPUT" ||
+          active.tagName === "TEXTAREA" ||
+          active.tagName === "SELECT")
+      ) {
+        return;
+      }
+      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "a" && filteredChapters.length > 0) {
+        e.preventDefault();
+        setSelectedIds(new Set(filteredChapters.map((ch) => ch.id)));
+        setSelectionAnchorId(filteredChapters[0].id);
+      } else if (e.key === "Escape" && selectedIds.size > 0) {
+        setSelectedIds(new Set());
+        setSelectionAnchorId(null);
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [
+    confirmDeleteIds,
+    filteredChapters,
+    importModalOpen,
+    previewModalMode,
+    selectedIds.size,
+  ]);
 
   const canReorder =
     statusFilter === "all" &&
@@ -371,13 +389,95 @@ export function ChapterListView({
     void commitReorder(orderedIds);
   };
 
-  const toggleSelectRow = (id: number) => {
-    setSelectedIds((prev) => {
-      const next = new Set(prev);
-      if (next.has(id)) next.delete(id);
-      else next.add(id);
-      return next;
-    });
+  const handleRowClick = (e: React.MouseEvent, ch: ChapterSummary, rowIdx: number) => {
+    const target = e.target as HTMLElement;
+    if (target.closest("button, input, select, a")) return;
+
+    if (e.shiftKey) {
+      window.getSelection()?.removeAllRanges();
+      const anchorIdx =
+        selectionAnchorId !== null
+          ? filteredChapters.findIndex((item) => item.id === selectionAnchorId)
+          : -1;
+      const start = anchorIdx >= 0 ? Math.min(anchorIdx, rowIdx) : rowIdx;
+      const end = anchorIdx >= 0 ? Math.max(anchorIdx, rowIdx) : rowIdx;
+      setSelectedIds((prev) => {
+        const next = e.ctrlKey || e.metaKey ? new Set(prev) : new Set<number>();
+        for (let i = start; i <= end; i += 1) {
+          next.add(filteredChapters[i].id);
+        }
+        return next;
+      });
+      if (anchorIdx < 0) setSelectionAnchorId(ch.id);
+      return;
+    }
+
+    if (e.ctrlKey || e.metaKey) {
+      setSelectedIds((prev) => {
+        const next = new Set(prev);
+        if (next.has(ch.id)) next.delete(ch.id);
+        else next.add(ch.id);
+        return next;
+      });
+      setSelectionAnchorId(ch.id);
+      return;
+    }
+
+    if (selectedIds.size === 1 && selectedIds.has(ch.id)) {
+      setSelectedIds(new Set());
+      setSelectionAnchorId(null);
+    } else {
+      setSelectedIds(new Set([ch.id]));
+      setSelectionAnchorId(ch.id);
+    }
+  };
+
+  const handleRowKeyDown = (e: React.KeyboardEvent<HTMLTableRowElement>, ch: ChapterSummary, rowIdx: number) => {
+    if (e.target !== e.currentTarget) return;
+    if (e.key === "Enter") {
+      e.preventDefault();
+      onOpenChapter(ch.id);
+      return;
+    }
+    if (e.key === " ") {
+      e.preventDefault();
+      setSelectedIds((prev) => {
+        const next = new Set(prev);
+        if (next.has(ch.id)) next.delete(ch.id);
+        else next.add(ch.id);
+        return next;
+      });
+      setSelectionAnchorId(ch.id);
+      return;
+    }
+    if (e.key === "ArrowDown" || e.key === "ArrowUp") {
+      const nextIdx = e.key === "ArrowDown" ? rowIdx + 1 : rowIdx - 1;
+      if (nextIdx < 0 || nextIdx >= filteredChapters.length) return;
+      e.preventDefault();
+      const nextCh = filteredChapters[nextIdx];
+      const nextRow =
+        e.key === "ArrowDown"
+          ? (e.currentTarget.nextElementSibling as HTMLElement | null)
+          : (e.currentTarget.previousElementSibling as HTMLElement | null);
+      nextRow?.focus();
+      if (e.shiftKey) {
+        const anchorIdx =
+          selectionAnchorId !== null
+            ? filteredChapters.findIndex((item) => item.id === selectionAnchorId)
+            : rowIdx;
+        const start = anchorIdx >= 0 ? Math.min(anchorIdx, nextIdx) : Math.min(rowIdx, nextIdx);
+        const end = anchorIdx >= 0 ? Math.max(anchorIdx, nextIdx) : Math.max(rowIdx, nextIdx);
+        const next = new Set<number>();
+        for (let i = start; i <= end; i += 1) {
+          next.add(filteredChapters[i].id);
+        }
+        setSelectedIds(next);
+        if (anchorIdx < 0) setSelectionAnchorId(ch.id);
+      } else {
+        setSelectedIds(new Set([nextCh.id]));
+        setSelectionAnchorId(nextCh.id);
+      }
+    }
   };
 
   return (
@@ -478,75 +578,118 @@ export function ChapterListView({
           <div className="flex flex-wrap items-center justify-between gap-3 border-t border-slate-800/80 pt-3 text-xs">
           <div className="flex flex-wrap items-center gap-2.5">
             {usingManualSelection ? (
-              <div className="flex items-center gap-2 rounded-lg border border-sky-700/60 bg-sky-950/40 px-2.5 py-1 text-sky-200">
+              <div className="flex flex-wrap items-center gap-2 rounded-lg border border-sky-700/60 bg-sky-950/40 px-2.5 py-1 text-sky-200">
                 <span>
-                  Đang tick chọn <strong>{selectedIds.size}</strong> chương
+                  Đã chọn <strong>{selectedIds.size}</strong> chương
                 </span>
-                <button
-                  type="button"
-                  onClick={() => setSelectedIds(new Set())}
-                  className="text-sky-300 underline hover:text-white"
-                >
-                  Bỏ chọn
-                </button>
+                {selectedIds.size === 1 && (
+                  <button
+                    type="button"
+                    disabled={deleting || hasTranslatingSelected || batchProgress?.running}
+                    onClick={() => setPreviewModalMode("split")}
+                    title={
+                      hasTranslatingSelected
+                        ? "Chương đang được dịch, không thể tách"
+                        : "Chọn vị trí tách và xem trước 2 chương kết quả"
+                    }
+                    className="inline-flex items-center gap-1 rounded bg-sky-600 px-2.5 py-0.5 font-medium text-white transition-colors hover:bg-sky-500 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-sky-400 disabled:opacity-50"
+                  >
+                    <Scissors className="h-3 w-3" /> Tách chương
+                  </button>
+                )}
                 {selectedIds.size >= 2 && (
                   <button
                     type="button"
-                    disabled={merging || deleting || batchProgress?.running}
-                    onClick={() => setConfirmMergeIds(Array.from(selectedIds))}
-                    className="inline-flex items-center gap-1 rounded bg-sky-800/80 px-2 py-0.5 text-sky-100 hover:bg-sky-700 disabled:opacity-50"
+                    disabled={deleting || hasTranslatingSelected || batchProgress?.running}
+                    onClick={() => setPreviewModalMode("merge")}
+                    title={
+                      hasTranslatingSelected
+                        ? "Có chương đang được dịch, không thể gộp"
+                        : "Xem trước kết quả sau khi gộp"
+                    }
+                    className="inline-flex items-center gap-1 rounded bg-sky-600 px-2.5 py-0.5 font-medium text-white transition-colors hover:bg-sky-500 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-sky-400 disabled:opacity-50"
                   >
                     <GitMerge className="h-3 w-3" /> Gộp thành 1 chương
                   </button>
                 )}
                 <button
                   type="button"
-                  disabled={deleting || merging || batchProgress?.running}
+                  disabled={deleting || batchProgress?.running}
                   onClick={() => setConfirmDeleteIds(Array.from(selectedIds))}
-                  className="inline-flex items-center gap-1 rounded bg-red-900/70 px-2 py-0.5 text-red-200 hover:bg-red-800 disabled:opacity-50"
+                  className="inline-flex items-center gap-1 rounded bg-red-900/70 px-2 py-0.5 text-red-200 transition-colors hover:bg-red-800 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-red-400 disabled:opacity-50"
                 >
                   <Trash2 className="h-3 w-3" /> Xóa đã chọn
                 </button>
+                {!allFilteredSelected && filteredChapters.length > 1 && (
+                  <button
+                    type="button"
+                    onClick={selectAllFiltered}
+                    className="text-sky-300 underline hover:text-white"
+                  >
+                    Chọn tất cả
+                  </button>
+                )}
+                <button
+                  type="button"
+                  onClick={() => {
+                    setSelectedIds(new Set());
+                    setSelectionAnchorId(null);
+                  }}
+                  className="text-sky-300 underline hover:text-white"
+                >
+                  Bỏ chọn
+                </button>
+                {selectedIds.size === 1 && (
+                  <span className="text-[11px] text-sky-300/80">
+                    · Shift/Ctrl+Click để chọn thêm để gộp
+                  </span>
+                )}
               </div>
             ) : (
-              <div className="flex items-center gap-1.5">
-                <span className="text-slate-400">STT:</span>
-                <input
-                  type="number"
-                  min={1}
-                  aria-label="Từ STT"
-                  value={startIdx}
-                  onChange={(e) => setStartIdx(Math.max(1, Number(e.target.value) || 1))}
-                  className="w-16 rounded-lg border border-slate-700 bg-slate-950 px-2 py-1 text-center text-slate-100 focus-visible:border-sky-500 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-sky-500/40"
-                />
-                <span className="text-slate-500">→</span>
-                <input
-                  type="number"
-                  min={1}
-                  aria-label="Đến STT"
-                  value={endIdx}
-                  onChange={(e) => setEndIdx(Math.max(1, Number(e.target.value) || 1))}
-                  className="w-16 rounded-lg border border-slate-700 bg-slate-950 px-2 py-1 text-center text-slate-100 focus-visible:border-sky-500 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-sky-500/40"
-                />
-                {chapters.length > 0 && (
-                  <>
-                    <button
-                      type="button"
-                      onClick={setAllRange}
-                      className="rounded border border-slate-700 px-2 py-1 text-[11px] text-slate-300 transition-colors hover:border-sky-500 hover:text-white"
-                    >
-                      Tất cả
-                    </button>
-                    <button
-                      type="button"
-                      disabled={!hasPendingOrError}
-                      onClick={handleSelectPendingRange}
-                      className="rounded border border-slate-700 px-2 py-1 text-[11px] text-slate-300 transition-colors hover:border-sky-500 hover:text-white disabled:opacity-40"
-                    >
-                      Chưa dịch
-                    </button>
-                  </>
-                )}
+              <div className="flex flex-wrap items-center gap-2">
+                <div className="flex items-center gap-1.5">
+                  <span className="text-slate-400">STT:</span>
+                  <input
+                    type="number"
+                    min={1}
+                    aria-label="Từ STT"
+                    value={startIdx}
+                    onChange={(e) => setStartIdx(Math.max(1, Number(e.target.value) || 1))}
+                    className="w-16 rounded-lg border border-slate-700 bg-slate-950 px-2 py-1 text-center text-slate-100 focus-visible:border-sky-500 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-sky-500/40"
+                  />
+                  <span className="text-slate-500">→</span>
+                  <input
+                    type="number"
+                    min={1}
+                    aria-label="Đến STT"
+                    value={endIdx}
+                    onChange={(e) => setEndIdx(Math.max(1, Number(e.target.value) || 1))}
+                    className="w-16 rounded-lg border border-slate-700 bg-slate-950 px-2 py-1 text-center text-slate-100 focus-visible:border-sky-500 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-sky-500/40"
+                  />
+                  {chapters.length > 0 && (
+                    <>
+                      <button
+                        type="button"
+                        onClick={setAllRange}
+                        className="rounded border border-slate-700 px-2 py-1 text-[11px] text-slate-300 transition-colors hover:border-sky-500 hover:text-white"
+                      >
+                        Tất cả
+                      </button>
+                      <button
+                        type="button"
+                        disabled={!hasPendingOrError}
+                        onClick={handleSelectPendingRange}
+                        className="rounded border border-slate-700 px-2 py-1 text-[11px] text-slate-300 transition-colors hover:border-sky-500 hover:text-white disabled:opacity-40"
+                      >
+                        Chưa dịch
+                      </button>
+                    </>
+                  )}
+                </div>
+                <span className="text-[11px] text-slate-500">
+                  Click chọn 1 chương để tách · Shift/Ctrl+Click ≥ 2 chương để gộp · Double-click
+                  để sửa
+                </span>
               </div>
             )}
 
@@ -668,31 +811,21 @@ export function ChapterListView({
 
       {/* Chapter Table */}
       <div className="flex-1 overflow-auto rounded-xl border border-slate-800 bg-slate-900/50">
-        <table className="w-full text-left text-sm">
+        <table aria-multiselectable="true" className="w-full text-left text-sm">
           <thead className="sticky top-0 bg-slate-900 text-xs uppercase text-slate-400">
             <tr>
-              <th className="w-10 px-3 py-3">
-                <input
-                  type="checkbox"
-                  disabled={filteredChapters.length === 0}
-                  checked={allFilteredSelected}
-                  onChange={toggleSelectAllFiltered}
-                  aria-label="Chọn tất cả chương đang hiển thị"
-                  className="rounded border-slate-600 bg-slate-950 text-sky-500 disabled:opacity-40"
-                />
-              </th>
-              <th className="w-28 px-2 py-3">STT</th>
-              <th className="w-40 px-3 py-3">Mục / Quyển</th>
-              <th className="px-3 py-3">Tiêu đề gốc</th>
-              <th className="px-3 py-3">Tiêu đề dịch</th>
-              <th className="w-32 px-3 py-3">Trạng thái</th>
-              <th className="w-48 px-4 py-3 text-right">Thao tác</th>
+              <th scope="col" className="w-28 px-3 py-3">STT</th>
+              <th scope="col" className="w-40 px-3 py-3">Mục / Quyển</th>
+              <th scope="col" className="px-3 py-3">Tiêu đề gốc</th>
+              <th scope="col" className="px-3 py-3">Tiêu đề dịch</th>
+              <th scope="col" className="w-32 px-3 py-3">Trạng thái</th>
+              <th scope="col" className="w-48 px-4 py-3 text-right">Thao tác</th>
             </tr>
           </thead>
           <tbody className="divide-y divide-slate-800/80">
             {loadingChapters ? (
               <tr>
-                <td colSpan={7} className="px-4 py-16 text-center text-sm text-slate-400">
+                <td colSpan={6} className="px-4 py-16 text-center text-sm text-slate-400">
                   <span className="inline-flex items-center justify-center">
                     <Loader2 className="mr-2 h-4 w-4 animate-spin" /> Đang tải danh sách chương...
                   </span>
@@ -700,13 +833,13 @@ export function ChapterListView({
               </tr>
             ) : chapters.length === 0 ? (
               <tr>
-                <td colSpan={7} className="px-4 py-16 text-center text-sm text-slate-400">
+                <td colSpan={6} className="px-4 py-16 text-center text-sm text-slate-400">
                   Chưa có chương nào trong truyện này.
                 </td>
               </tr>
             ) : filteredChapters.length === 0 ? (
               <tr>
-                <td colSpan={7} className="px-4 py-16 text-center text-sm text-slate-400">
+                <td colSpan={6} className="px-4 py-16 text-center text-sm text-slate-400">
                   <div className="flex flex-col items-center justify-center gap-2.5">
                     <p>Không có chương nào khớp bộ lọc hiện tại.</p>
                     <button
@@ -732,31 +865,34 @@ export function ChapterListView({
                 return (
                   <tr
                     key={ch.id}
+                    tabIndex={0}
+                    aria-selected={checked}
                     draggable={canReorder}
+                    onMouseDown={(e) => {
+                      if (e.shiftKey) e.preventDefault();
+                    }}
+                    onClick={(e) => handleRowClick(e, ch, idx)}
+                    onDoubleClick={(e) => {
+                      const target = e.target as HTMLElement;
+                      if (target.closest("button, input, select, a")) return;
+                      onOpenChapter(ch.id);
+                    }}
+                    onKeyDown={(e) => handleRowKeyDown(e, ch, idx)}
                     onDragStart={() => setDragId(ch.id)}
                     onDragOver={(e) => {
                       if (canReorder && dragId !== null) e.preventDefault();
                     }}
                     onDrop={() => handleDropOnChapter(ch.id)}
                     onDragEnd={() => setDragId(null)}
-                    className={`${
+                    className={`cursor-pointer select-none transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-sky-500 ${
                       dragId === ch.id
                         ? "opacity-40"
                         : checked
-                          ? "bg-sky-950/20"
+                          ? "bg-sky-950/45 shadow-[inset_3px_0_0_0_#38bdf8]"
                           : "hover:bg-slate-800/40"
                     }`}
                   >
-                    <td className="px-3 py-2.5">
-                      <input
-                        type="checkbox"
-                        checked={checked}
-                        onChange={() => toggleSelectRow(ch.id)}
-                        aria-label={`Chọn ${ch.title_raw}`}
-                        className="rounded border-slate-600 bg-slate-950 text-sky-500"
-                      />
-                    </td>
-                    <td className="px-2 py-2.5 font-mono text-xs text-slate-400">
+                    <td className="px-3 py-2.5 font-mono text-xs text-slate-400">
                       <div className="flex items-center gap-1">
                         {canReorder && (
                           <span
@@ -853,16 +989,10 @@ export function ChapterListView({
                         </div>
                       )}
                     </td>
-                    <td
-                      onClick={() => onOpenChapter(ch.id)}
-                      className="cursor-pointer px-3 py-2.5 text-slate-300 hover:text-sky-400"
-                    >
+                    <td className="px-3 py-2.5 text-slate-300">
                       {ch.title_raw || "(Không tiêu đề)"}
                     </td>
-                    <td
-                      onClick={() => onOpenChapter(ch.id)}
-                      className="cursor-pointer px-3 py-2.5 font-medium text-slate-100 hover:text-sky-400"
-                    >
+                    <td className="px-3 py-2.5 font-medium text-slate-100">
                       {ch.title_translated || (
                         <span className="text-slate-500">Chưa dịch</span>
                       )}
@@ -971,18 +1101,41 @@ export function ChapterListView({
         onCancel={() => setConfirmDeleteIds(null)}
       />
 
-      <ConfirmDialog
-        open={confirmMergeIds !== null}
-        title="Gộp thành 1 chương"
-        message={
-          confirmMergeIds
-            ? `Gộp ${confirmMergeIds.length} chương đã chọn theo thứ tự vào chương đầu tiên? Nếu trong đó có chương chưa dịch, trạng thái sẽ đặt về Chờ dịch.`
-            : ""
-        }
-        confirmLabel="Gộp chương"
-        cancelLabel="Hủy"
-        onConfirm={() => void handleConfirmMerge()}
-        onCancel={() => setConfirmMergeIds(null)}
+      <SplitMergePreviewModal
+        open={previewModalMode !== null}
+        mode={previewModalMode ?? "split"}
+        projectId={project.id}
+        targetChapters={selectedChaptersOrdered}
+        onClose={() => setPreviewModalMode(null)}
+        onSplitSuccess={async (res) => {
+          setSelectedIds(new Set());
+          setSelectionAnchorId(null);
+          setNotice(
+            `Đã tách thành STT ${res.new_chapter_index - 1} và chương mới STT ${res.new_chapter_index}.`,
+          );
+          const warnings: string[] = [];
+          if (res.was_done) {
+            warnings.push("Chương gốc đã dịch trước đó có thể cần kiểm tra hoặc dịch lại.");
+          }
+          if (res.affected_done_after > 0) {
+            warnings.push(`Có ${res.affected_done_after} chương đã dịch phía sau.`);
+          }
+          if (warnings.length > 0) {
+            setContextWarning(warnings.join(" "));
+          }
+          await onRefreshChapters();
+        }}
+        onMergeSuccess={async (res) => {
+          const count = selectedChaptersOrdered.length;
+          setSelectedIds(new Set());
+          setSelectionAnchorId(null);
+          setNotice(
+            `Đã gộp ${count} chương thành 1 chương${
+              res.status === "pending" ? " (đặt về trạng thái Chờ dịch để dịch đầy đủ)." : "."
+            }`,
+          );
+          await onRefreshChapters();
+        }}
       />
     </div>
   );

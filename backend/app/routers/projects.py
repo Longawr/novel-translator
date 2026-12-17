@@ -1,9 +1,10 @@
-from pathlib import Path
+import asyncio
 import re
 import time
 import uuid
-from typing import Any
-from urllib.parse import quote
+from pathlib import Path
+from typing import Any, TypedDict
+from urllib.parse import quote, urlparse
 
 import aiosqlite
 from fastapi import APIRouter, File, Form, HTTPException, Query, UploadFile
@@ -23,16 +24,179 @@ from app.core.cleaner import (
 from app.core.dictionary import convert_to_sino_vietnamese
 from app.core.exporter import export_project_epub, export_project_txt
 from app.core.translator import bootstrap_project_bible, compute_chapter_qa, get_active_project_job
+from app.core.url_importer import UrlImportError, fetch_and_parse_url
 from app.database import get_db
 from app.schemas import (
-    BootstrapStoryBibleResponse,
     BootstrapRequest,
+    BootstrapStoryBibleResponse,
     GlobalReplaceRequest,
     ImportConfirmRequest,
+    ImportPreviewFailedUrlOut,
+    ImportPreviewItemOut,
+    ImportPreviewOut,
     ProjectCreate,
     ProjectOut,
     ProjectUpdate,
+    UrlImportPreviewRequest,
 )
+
+
+class _ExistingChapterRow(TypedDict):
+    id: int
+    chapter_index: int
+    title_raw: str
+    volume_title: str
+    content_raw: str
+    content_hash: str
+
+
+class _StoredImportItem(TypedDict):
+    temp_id: int
+    title_raw: str
+    content_raw: str
+    volume_title: str
+    chapter_type: str
+    display_label: str
+    content_hash: str
+    duplicate_chapter_id: int | None
+    duplicate_chapter_index: int | None
+    duplicate_in_batch_index: int | None
+    duplicate_reason: str | None
+
+
+def _validate_custom_pattern(custom_pattern: str) -> None:
+    if custom_pattern.strip():
+        try:
+            re.compile(custom_pattern)
+        except re.error as exc:
+            raise HTTPException(
+                status_code=400,
+                detail=f"Mẫu biểu thức chính quy (regex) không hợp lệ: {exc}",
+            ) from exc
+
+
+async def _load_import_context(
+    db: aiosqlite.Connection,
+    project_id: int,
+) -> tuple[bool, list[_ExistingChapterRow]]:
+    cur = await db.execute("SELECT convert_trad_to_simp FROM projects WHERE id = ?", (project_id,))
+    proj = await cur.fetchone()
+    if not proj:
+        raise HTTPException(status_code=404, detail="Không tìm thấy truyện.")
+    convert_t2s = bool(proj["convert_trad_to_simp"])
+
+    existing_cur = await db.execute(
+        """
+        SELECT id, chapter_index, title_raw, volume_title, content_raw, content_hash
+        FROM chapters
+        WHERE project_id = ?
+        """,
+        (project_id,),
+    )
+    existing_rows: list[_ExistingChapterRow] = [
+        {
+            "id": int(r["id"]),
+            "chapter_index": int(r["chapter_index"]),
+            "title_raw": str(r["title_raw"] or ""),
+            "volume_title": str(r["volume_title"] or ""),
+            "content_raw": str(r["content_raw"] or ""),
+            "content_hash": str(r["content_hash"] or ""),
+        }
+        for r in await existing_cur.fetchall()
+    ]
+    return convert_t2s, existing_rows
+
+
+def _build_import_preview_response(
+    project_id: int,
+    existing_rows: list[_ExistingChapterRow],
+    parsed: list[ParsedChapter],
+    failed_urls: list[ImportPreviewFailedUrlOut] | None = None,
+) -> ImportPreviewOut:
+    by_hash: dict[str, _ExistingChapterRow] = {}
+    by_vol_title: dict[tuple[str, str], _ExistingChapterRow] = {}
+    for row in existing_rows:
+        h = row["content_hash"] or compute_content_hash(row["content_raw"])
+        by_hash[h] = row
+        t_key = normalize_title_key(row["title_raw"])
+        if t_key:
+            v_key = normalize_title_key(row["volume_title"])
+            by_vol_title[(v_key, t_key)] = row
+
+    stored_items: list[_StoredImportItem] = []
+    preview_items: list[ImportPreviewItemOut] = []
+    seen_batch_hashes: dict[str, int] = {}
+    duplicate_count = 0
+    batch_duplicate_count = 0
+
+    for temp_id, ch in enumerate(parsed):
+        dup_row = by_hash.get(ch.content_hash)
+        dup_reason: str | None = "content" if dup_row else None
+        if not dup_row:
+            t_key = normalize_title_key(ch.title_raw)
+            v_key = normalize_title_key(ch.volume_title)
+            if t_key and (v_key, t_key) in by_vol_title:
+                dup_row = by_vol_title[(v_key, t_key)]
+                dup_reason = "title"
+
+        dup_batch_idx: int | None = None
+        if dup_row:
+            duplicate_count += 1
+        else:
+            dup_batch_idx = seen_batch_hashes.get(ch.content_hash)
+            if dup_batch_idx is not None:
+                batch_duplicate_count += 1
+                dup_reason = "content"
+            else:
+                seen_batch_hashes[ch.content_hash] = temp_id + 1
+
+        stored_items.append(
+            {
+                "temp_id": temp_id,
+                "title_raw": ch.title_raw,
+                "content_raw": ch.content_raw,
+                "volume_title": ch.volume_title,
+                "chapter_type": ch.chapter_type,
+                "display_label": ch.display_label,
+                "content_hash": ch.content_hash,
+                "duplicate_chapter_id": dup_row["id"] if dup_row else None,
+                "duplicate_chapter_index": dup_row["chapter_index"] if dup_row else None,
+                "duplicate_in_batch_index": dup_batch_idx,
+                "duplicate_reason": dup_reason,
+            }
+        )
+        preview_items.append(
+            {
+                "temp_id": temp_id,
+                "title_raw": ch.title_raw,
+                "volume_title": ch.volume_title,
+                "chapter_type": ch.chapter_type,
+                "display_label": ch.display_label,
+                "char_count": len(ch.content_raw),
+                "snippet": ch.content_raw[:140],
+                "duplicate_chapter_id": dup_row["id"] if dup_row else None,
+                "duplicate_chapter_index": dup_row["chapter_index"] if dup_row else None,
+                "duplicate_in_batch_index": dup_batch_idx,
+                "duplicate_reason": dup_reason,
+            }
+        )
+
+    _prune_import_previews()
+    preview_id = uuid.uuid4().hex[:16]
+    _import_previews[preview_id] = {
+        "project_id": project_id,
+        "created_at": time.time(),
+        "items": stored_items,
+    }
+
+    return {
+        "preview_id": preview_id,
+        "total": len(preview_items),
+        "duplicate_count": duplicate_count,
+        "batch_duplicate_count": batch_duplicate_count,
+        "items": preview_items,
+        "failed_urls": failed_urls or [],
+    }
 
 router = APIRouter(prefix="/projects", tags=["projects"])
 
@@ -57,14 +221,7 @@ def _parse_uploaded_files(
     if not files_data:
         raise HTTPException(status_code=400, detail="Vui lòng chọn ít nhất một file.")
 
-    if custom_pattern.strip():
-        try:
-            re.compile(custom_pattern)
-        except re.error as exc:
-            raise HTTPException(
-                status_code=400,
-                detail=f"Mẫu biểu thức chính quy (regex) không hợp lệ: {exc}",
-            ) from exc
+    _validate_custom_pattern(custom_pattern)
 
     sorted_files = sorted(files_data, key=lambda item: natural_sort_key(item[0]))
     per_file_entries: list[tuple[str, list[ParsedChapter]]] = []
@@ -204,24 +361,9 @@ async def preview_import_novel(
     project_id: int,
     files: list[UploadFile] = File(...),
     custom_pattern: str = Form(""),
-) -> dict[str, Any]:
-
+) -> ImportPreviewOut:
     async with get_db() as db:
-        cur = await db.execute("SELECT convert_trad_to_simp FROM projects WHERE id = ?", (project_id,))
-        proj = await cur.fetchone()
-        if not proj:
-            raise HTTPException(status_code=404, detail="Không tìm thấy truyện.")
-        convert_t2s = bool(proj["convert_trad_to_simp"])
-
-        existing_cur = await db.execute(
-            """
-            SELECT id, chapter_index, title_raw, volume_title, content_raw, content_hash
-            FROM chapters
-            WHERE project_id = ?
-            """,
-            (project_id,),
-        )
-        existing_rows = [dict(r) for r in await existing_cur.fetchall()]
+        convert_t2s, existing_rows = await _load_import_context(db, project_id)
 
     files_data: list[tuple[str, bytes]] = []
     for f in files:
@@ -234,90 +376,75 @@ async def preview_import_novel(
         convert_t2s=convert_t2s,
         custom_pattern=custom_pattern,
     )
+    return _build_import_preview_response(project_id, existing_rows, parsed)
 
-    by_hash: dict[str, dict[str, Any]] = {}
-    by_vol_title: dict[tuple[str, str], dict[str, Any]] = {}
-    for row in existing_rows:
-        h = row["content_hash"] or compute_content_hash(row["content_raw"])
-        by_hash[h] = row
-        t_key = normalize_title_key(row["title_raw"])
-        if t_key:
-            v_key = normalize_title_key(row["volume_title"])
-            by_vol_title[(v_key, t_key)] = row
 
-    stored_items: list[dict[str, Any]] = []
-    preview_items: list[dict[str, Any]] = []
-    seen_batch_hashes: dict[str, int] = {}
-    duplicate_count = 0
-    batch_duplicate_count = 0
+@router.post("/{project_id}/import/preview-url")
+async def preview_import_novel_from_urls(
+    project_id: int,
+    payload: UrlImportPreviewRequest,
+) -> ImportPreviewOut:
+    _validate_custom_pattern(payload.custom_pattern)
 
-    for temp_id, ch in enumerate(parsed):
-        dup_row = by_hash.get(ch.content_hash)
-        dup_reason: str | None = "content" if dup_row else None
-        if not dup_row:
-            t_key = normalize_title_key(ch.title_raw)
-            v_key = normalize_title_key(ch.volume_title)
-            if t_key and (v_key, t_key) in by_vol_title:
-                dup_row = by_vol_title[(v_key, t_key)]
-                dup_reason = "title"
+    cleaned_urls = list(dict.fromkeys(u.strip() for u in payload.urls if u.strip()))
+    if not cleaned_urls:
+        raise HTTPException(status_code=400, detail="Vui lòng nhập ít nhất một URL hợp lệ.")
 
-        dup_batch_idx: int | None = None
-        if dup_row:
-            duplicate_count += 1
-        else:
-            dup_batch_idx = seen_batch_hashes.get(ch.content_hash)
-            if dup_batch_idx is not None:
-                batch_duplicate_count += 1
-                dup_reason = "content"
-            else:
-                seen_batch_hashes[ch.content_hash] = temp_id + 1
+    async with get_db() as db:
+        convert_t2s, existing_rows = await _load_import_context(db, project_id)
 
-        stored_items.append(
-            {
-                "temp_id": temp_id,
-                "title_raw": ch.title_raw,
-                "content_raw": ch.content_raw,
-                "volume_title": ch.volume_title,
-                "chapter_type": ch.chapter_type,
-                "display_label": ch.display_label,
-                "content_hash": ch.content_hash,
-                "duplicate_chapter_id": dup_row["id"] if dup_row else None,
-                "duplicate_chapter_index": dup_row["chapter_index"] if dup_row else None,
-                "duplicate_in_batch_index": dup_batch_idx,
-                "duplicate_reason": dup_reason,
-            }
+    sem = asyncio.Semaphore(4)
+    host_locks: dict[str, asyncio.Lock] = {}
+    last_host_fetch: dict[str, float] = {}
+
+    async def _fetch_one(target_url: str) -> tuple[str, list[ParsedChapter] | None, str | None]:
+        host = (urlparse(target_url).hostname or "").lower()
+        host_lock = host_locks.setdefault(host, asyncio.Lock())
+        async with sem, host_lock:
+            last_ts = last_host_fetch.get(host)
+            if last_ts is not None:
+                elapsed = time.monotonic() - last_ts
+                if elapsed < 0.4:
+                    await asyncio.sleep(0.4 - elapsed)
+            try:
+                chapters = await fetch_and_parse_url(
+                    target_url,
+                    convert_t2s=convert_t2s,
+                    custom_pattern=payload.custom_pattern,
+                    content_selector=payload.content_selector,
+                )
+                return target_url, chapters, None
+            except UrlImportError as exc:
+                return target_url, None, str(exc)
+            finally:
+                last_host_fetch[host] = time.monotonic()
+
+    results = await asyncio.gather(*(_fetch_one(u) for u in cleaned_urls))
+
+    parsed: list[ParsedChapter] = []
+    failed_urls: list[ImportPreviewFailedUrlOut] = []
+    for target_url, chapters, err in results:
+        if chapters:
+            parsed.extend(chapters)
+        elif err:
+            failed_urls.append({"url": target_url, "error": err})
+
+    if not parsed:
+        detail = (
+            failed_urls[0]["error"]
+            if len(failed_urls) == 1
+            else f"Không thể tải nội dung từ {len(failed_urls)} URL. Lỗi đầu tiên: {failed_urls[0]['error']}"
+            if failed_urls
+            else "Không trích xuất được chương nào từ URL đã nhập."
         )
-        preview_items.append(
-            {
-                "temp_id": temp_id,
-                "title_raw": ch.title_raw,
-                "volume_title": ch.volume_title,
-                "chapter_type": ch.chapter_type,
-                "display_label": ch.display_label,
-                "char_count": len(ch.content_raw),
-                "snippet": ch.content_raw[:140],
-                "duplicate_chapter_id": dup_row["id"] if dup_row else None,
-                "duplicate_chapter_index": dup_row["chapter_index"] if dup_row else None,
-                "duplicate_in_batch_index": dup_batch_idx,
-                "duplicate_reason": dup_reason,
-            }
-        )
+        raise HTTPException(status_code=400, detail=detail)
 
-    _prune_import_previews()
-    preview_id = uuid.uuid4().hex[:16]
-    _import_previews[preview_id] = {
-        "project_id": project_id,
-        "created_at": time.time(),
-        "items": stored_items,
-    }
-
-    return {
-        "preview_id": preview_id,
-        "total": len(preview_items),
-        "duplicate_count": duplicate_count,
-        "batch_duplicate_count": batch_duplicate_count,
-        "items": preview_items,
-    }
+    return _build_import_preview_response(
+        project_id,
+        existing_rows,
+        parsed,
+        failed_urls=failed_urls,
+    )
 
 
 @router.post("/{project_id}/import/confirm")

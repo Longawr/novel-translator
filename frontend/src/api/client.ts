@@ -109,6 +109,18 @@ export const api = {
       body: formData,
     });
   },
+  previewImportFromUrls: (
+    projectId: number,
+    payload: {
+      urls: string[];
+      custom_pattern?: string;
+      content_selector?: string;
+    },
+  ) =>
+    request<ImportPreviewResponse>(`/projects/${projectId}/import/preview-url`, {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }),
   confirmImport: (
     projectId: number,
     payload: {

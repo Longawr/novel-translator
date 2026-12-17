@@ -169,6 +169,40 @@ class ImportConfirmRequest(BaseModel):
     )
 
 
+class UrlImportPreviewRequest(BaseModel):
+    urls: list[str] = Field(..., min_length=1, max_length=50)
+    custom_pattern: str = ""
+    content_selector: str = ""
+
+
+class ImportPreviewFailedUrlOut(TypedDict):
+    url: str
+    error: str
+
+
+class ImportPreviewItemOut(TypedDict):
+    temp_id: int
+    title_raw: str
+    volume_title: str
+    chapter_type: str
+    display_label: str
+    char_count: int
+    snippet: str
+    duplicate_chapter_id: int | None
+    duplicate_chapter_index: int | None
+    duplicate_in_batch_index: int | None
+    duplicate_reason: str | None
+
+
+class ImportPreviewOut(TypedDict):
+    preview_id: str
+    total: int
+    duplicate_count: int
+    batch_duplicate_count: int
+    items: list[ImportPreviewItemOut]
+    failed_urls: list[ImportPreviewFailedUrlOut]
+
+
 class GlossaryCreate(BaseModel):
     source_term: str = Field(..., min_length=1)
     target_term: str = Field(..., min_length=1)

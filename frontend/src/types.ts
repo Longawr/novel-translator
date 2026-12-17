@@ -51,12 +51,18 @@ export interface ImportPreviewItem {
   duplicate_reason: "content" | "title" | null;
 }
 
+export interface ImportPreviewFailedUrl {
+  url: string;
+  error: string;
+}
+
 export interface ImportPreviewResponse {
   preview_id: string;
   total: number;
   duplicate_count: number;
   batch_duplicate_count: number;
   items: ImportPreviewItem[];
+  failed_urls?: ImportPreviewFailedUrl[];
 }
 
 export interface ChapterDetail extends ChapterSummary {

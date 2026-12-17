@@ -19,3 +19,13 @@
 ::-webkit-scrollbar-thumb:hover {
   background: #475569;
 }
+
+dialog:modal {
+  overscroll-behavior: contain;
+}
+
+dialog::backdrop {
+  overflow: hidden;
+  overscroll-behavior: contain;
+  background: rgb(0 0 0 / 0.75);
+}
