@@ -1,6 +1,8 @@
 import json
 from pathlib import Path
-from typing import Any
+from typing import Literal, TypedDict, TypeGuard
+
+from pydantic import TypeAdapter
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 BASE_DIR = Path(__file__).resolve().parent.parent
@@ -31,6 +33,37 @@ class Settings(BaseSettings):
 settings = Settings()
 
 
+class RuntimeApiProfile(TypedDict):
+    id: str
+    name: str
+    provider: Literal["gemini", "openai"]
+    base_url: str
+    api_key: str
+    is_default: bool
+
+
+class WorkflowStep(TypedDict):
+    enabled: bool
+    profile_id: str
+    model_name: str
+    temperature: float
+
+
+class RuntimeConfig(TypedDict):
+    gemini_api_key: str
+    openai_api_key: str
+    openai_base_url: str
+    default_provider: str
+    default_gemini_model: str
+    default_openai_model: str
+    max_concurrency: int
+    api_profiles: list[RuntimeApiProfile]
+    workflow: dict[str, WorkflowStep]
+
+
+_CONFIG_DICT_ADAPTER: TypeAdapter[dict[str, object]] = TypeAdapter(dict[str, object])
+
+
 def ensure_data_dirs() -> None:
     DATA_DIR.mkdir(parents=True, exist_ok=True)
     DICTS_DIR.mkdir(parents=True, exist_ok=True)
@@ -53,8 +86,14 @@ def _normalize_url(url: str) -> str:
     return url.strip().rstrip("/").lower()
 
 
-def _normalize_profile(raw: dict[str, Any], index: int) -> dict[str, Any]:
-    provider = "openai" if raw.get("provider") == "openai" else "gemini"
+def _is_object_list(value: object) -> TypeGuard[list[object]]:
+    return isinstance(value, list)
+
+
+def _normalize_profile(raw: dict[str, object], index: int) -> RuntimeApiProfile:
+    provider: Literal["gemini", "openai"] = (
+        "openai" if raw.get("provider") == "openai" else "gemini"
+    )
     base_url = str(raw.get("base_url") or "").strip()
     if provider == "openai" and not base_url:
         base_url = "https://api.openai.com/v1"
@@ -62,8 +101,9 @@ def _normalize_profile(raw: dict[str, Any], index: int) -> dict[str, Any]:
         base_url = ""
 
     api_key = str(raw.get("api_key") or "").strip()
-    if not api_key and isinstance(raw.get("api_keys"), list) and raw["api_keys"]:
-        api_key = str(raw["api_keys"][0] or "").strip()
+    raw_keys = raw.get("api_keys")
+    if not api_key and _is_object_list(raw_keys) and raw_keys:
+        api_key = str(raw_keys[0] or "").strip()
 
     default_name = "Google Gemini" if provider == "gemini" else _infer_openai_profile_name(base_url)
     return {
@@ -76,46 +116,51 @@ def _normalize_profile(raw: dict[str, Any], index: int) -> dict[str, Any]:
     }
 
 
-def _expand_multi_key_profiles(raw_profiles: list[Any]) -> list[dict[str, Any]]:
+def _expand_multi_key_profiles(raw_profiles: object) -> list[RuntimeApiProfile]:
     """Expand any legacy multi-key profile entries into 1 row per API key."""
-    expanded: list[dict[str, Any]] = []
+    expanded: list[RuntimeApiProfile] = []
+    if not _is_object_list(raw_profiles):
+        return expanded
+
     for idx, item in enumerate(raw_profiles):
         if not isinstance(item, dict):
             continue
-        raw_keys = item.get("api_keys")
-        if isinstance(raw_keys, list) and len(raw_keys) > 1:
-            clean_keys = [str(k).strip() for k in raw_keys if str(k).strip()]
-            if clean_keys:
-                base_id = str(item.get("id") or f"profile-{idx + 1}").strip()
-                is_def = bool(item.get("is_default", False))
-                for k_idx, key in enumerate(clean_keys):
-                    row_id = base_id if k_idx == 0 else f"{base_id}-k{k_idx + 1}"
-                    expanded.append(
-                        _normalize_profile(
-                            {
-                                **item,
-                                "id": row_id,
-                                "api_key": key,
-                                "is_default": is_def and k_idx == 0,
-                            },
-                            len(expanded),
+        raw = _CONFIG_DICT_ADAPTER.validate_python(item)
+        raw_keys = raw.get("api_keys")
+        if _is_object_list(raw_keys):
+            if len(raw_keys) > 1:
+                clean_keys = [str(key).strip() for key in raw_keys if str(key).strip()]
+                if clean_keys:
+                    base_id = str(raw.get("id") or f"profile-{idx + 1}").strip()
+                    is_def = bool(raw.get("is_default", False))
+                    for k_idx, key in enumerate(clean_keys):
+                        row_id = base_id if k_idx == 0 else f"{base_id}-k{k_idx + 1}"
+                        expanded.append(
+                            _normalize_profile(
+                                {
+                                    **raw,
+                                    "id": row_id,
+                                    "api_key": key,
+                                    "is_default": is_def and k_idx == 0,
+                                },
+                                len(expanded),
+                            )
                         )
-                    )
-                continue
-        expanded.append(_normalize_profile(item, len(expanded)))
+                    continue
+        expanded.append(_normalize_profile(raw, len(expanded)))
     return expanded
 
 
-def _build_legacy_profiles(base: dict[str, Any]) -> list[dict[str, Any]]:
-    default_provider = "openai" if base.get("default_provider") == "openai" else "gemini"
-    openai_url = str(base.get("openai_base_url") or "https://api.openai.com/v1").strip()
+def _build_legacy_profiles(base: RuntimeConfig) -> list[RuntimeApiProfile]:
+    default_provider = "openai" if base["default_provider"] == "openai" else "gemini"
+    openai_url = str(base["openai_base_url"] or "https://api.openai.com/v1").strip()
     return [
         {
             "id": "gemini-default",
             "name": "Google Gemini",
             "provider": "gemini",
             "base_url": "",
-            "api_key": str(base.get("gemini_api_key") or "").strip(),
+            "api_key": base["gemini_api_key"].strip(),
             "is_default": default_provider == "gemini",
         },
         {
@@ -123,13 +168,15 @@ def _build_legacy_profiles(base: dict[str, Any]) -> list[dict[str, Any]]:
             "name": _infer_openai_profile_name(openai_url),
             "provider": "openai",
             "base_url": openai_url,
-            "api_key": str(base.get("openai_api_key") or "").strip(),
+            "api_key": base["openai_api_key"].strip(),
             "is_default": default_provider == "openai",
         },
     ]
 
 
-def _ensure_single_default(profiles: list[dict[str, Any]]) -> list[dict[str, Any]]:
+def _ensure_single_default(
+    profiles: list[RuntimeApiProfile],
+) -> list[RuntimeApiProfile]:
     if not profiles:
         return profiles
     found_default = False
@@ -143,12 +190,12 @@ def _ensure_single_default(profiles: list[dict[str, Any]]) -> list[dict[str, Any
     return profiles
 
 
-def _get_active_profile(cfg: dict[str, Any]) -> dict[str, Any] | None:
-    profiles: list[dict[str, Any]] = cfg.get("api_profiles") or []
+def _get_active_profile(cfg: RuntimeConfig) -> RuntimeApiProfile | None:
+    profiles = cfg["api_profiles"]
     return next((p for p in profiles if p["is_default"]), profiles[0] if profiles else None)
 
 
-DEFAULT_WORKFLOW: dict[str, dict[str, Any]] = {
+DEFAULT_WORKFLOW: dict[str, WorkflowStep] = {
     "bootstrap": {
         "enabled": True,
         "profile_id": "",
@@ -176,15 +223,20 @@ DEFAULT_WORKFLOW: dict[str, dict[str, Any]] = {
 }
 
 
-def _normalize_workflow(raw: Any) -> dict[str, dict[str, Any]]:
-    result: dict[str, dict[str, Any]] = {}
-    src = raw if isinstance(raw, dict) else {}
+def _normalize_workflow(raw: object) -> dict[str, WorkflowStep]:
+    result: dict[str, WorkflowStep] = {}
+    src = _CONFIG_DICT_ADAPTER.validate_python(raw) if isinstance(raw, dict) else {}
     for task_key, defaults in DEFAULT_WORKFLOW.items():
         step = src.get(task_key)
         if not isinstance(step, dict):
             step = {}
+        else:
+            step = _CONFIG_DICT_ADAPTER.validate_python(step)
+        raw_temperature = step.get("temperature", defaults["temperature"])
         try:
-            temp = float(step.get("temperature", defaults["temperature"]))
+            if not isinstance(raw_temperature, (str, int, float)):
+                raise TypeError("Workflow temperature must be numeric.")
+            temp = float(raw_temperature)
         except (TypeError, ValueError):
             temp = float(defaults["temperature"])
         temp = max(0.0, min(1.5, round(temp, 2)))
@@ -197,8 +249,8 @@ def _normalize_workflow(raw: Any) -> dict[str, dict[str, Any]]:
     return result
 
 
-def _sync_legacy_fields(cfg: dict[str, Any]) -> None:
-    profiles: list[dict[str, Any]] = cfg.get("api_profiles") or []
+def _sync_legacy_fields(cfg: RuntimeConfig) -> None:
+    profiles = cfg["api_profiles"]
     if not profiles:
         return
     default_p = _get_active_profile(cfg) or profiles[0]
@@ -221,10 +273,44 @@ def _sync_legacy_fields(cfg: dict[str, Any]) -> None:
         cfg["openai_base_url"] = openai_p["base_url"] or "https://api.openai.com/v1"
 
 
-def load_runtime_config() -> dict[str, Any]:
+def _apply_runtime_fields(
+    config: RuntimeConfig,
+    fields: dict[str, object],
+    *,
+    ignore_empty: bool,
+) -> None:
+    for key in (
+        "gemini_api_key",
+        "openai_api_key",
+        "openai_base_url",
+        "default_provider",
+        "default_gemini_model",
+        "default_openai_model",
+    ):
+        value = fields.get(key)
+        if isinstance(value, str) and (value or not ignore_empty):
+            match key:
+                case "gemini_api_key":
+                    config["gemini_api_key"] = value
+                case "openai_api_key":
+                    config["openai_api_key"] = value
+                case "openai_base_url":
+                    config["openai_base_url"] = value
+                case "default_provider":
+                    config["default_provider"] = value
+                case "default_gemini_model":
+                    config["default_gemini_model"] = value
+                case "default_openai_model":
+                    config["default_openai_model"] = value
+    max_concurrency = fields.get("max_concurrency")
+    if type(max_concurrency) is int:
+        config["max_concurrency"] = max_concurrency
+
+
+def load_runtime_config() -> RuntimeConfig:
     """Load config combining .env defaults with local settings.json overrides."""
     ensure_data_dirs()
-    base: dict[str, Any] = {
+    base: RuntimeConfig = {
         "gemini_api_key": settings.gemini_api_key,
         "openai_api_key": settings.openai_api_key,
         "openai_base_url": settings.openai_base_url,
@@ -235,78 +321,86 @@ def load_runtime_config() -> dict[str, Any]:
         "api_profiles": [],
         "workflow": _normalize_workflow(None),
     }
-    saved: dict[str, Any] = {}
+    saved: dict[str, object] = {}
     if SETTINGS_FILE.exists():
         try:
-            saved = json.loads(SETTINGS_FILE.read_text(encoding="utf-8"))
-            for k, v in saved.items():
-                if k not in ("api_profiles", "workflow") and k in base and v is not None and v != "":
-                    base[k] = v
+            loaded: object = json.loads(SETTINGS_FILE.read_text(encoding="utf-8"))
+            if isinstance(loaded, dict):
+                saved = _CONFIG_DICT_ADAPTER.validate_python(loaded)
+            _apply_runtime_fields(base, saved, ignore_empty=True)
         except (json.JSONDecodeError, OSError):
             saved = {}
 
     if base["default_gemini_model"] == "gemini-2.5-flash" and not base["gemini_api_key"]:
         base["default_gemini_model"] = "gemini-3.5-flash-lite"
 
-    raw_profiles = saved.get("api_profiles") if isinstance(saved, dict) else None
-    if isinstance(raw_profiles, list) and len(raw_profiles) > 0:
-        profiles = _expand_multi_key_profiles(raw_profiles)
+    raw_profiles = saved.get("api_profiles")
+    if _is_object_list(raw_profiles):
+        profiles = (
+            _expand_multi_key_profiles(raw_profiles)
+            if raw_profiles
+            else _build_legacy_profiles(base)
+        )
     else:
         profiles = _build_legacy_profiles(base)
 
     base["api_profiles"] = _ensure_single_default(profiles)
-    base["workflow"] = _normalize_workflow(saved.get("workflow") if isinstance(saved, dict) else None)
+    base["workflow"] = _normalize_workflow(saved.get("workflow"))
     _sync_legacy_fields(base)
     return base
 
 
-def save_runtime_config(updates: dict[str, Any]) -> dict[str, Any]:
+def save_runtime_config(updates: dict[str, object]) -> RuntimeConfig:
     """Persist configuration updates and API key rows to local data/settings.json."""
     current = load_runtime_config()
-    existing_by_id = {p["id"]: p for p in current.get("api_profiles", [])}
+    existing_profiles = current["api_profiles"]
+    existing_by_id = {profile["id"]: profile for profile in existing_profiles}
 
     incoming_profiles = updates.get("api_profiles")
-    if isinstance(incoming_profiles, list) and len(incoming_profiles) > 0:
-        merged_profiles: list[dict[str, Any]] = []
-        for idx, raw in enumerate(incoming_profiles):
-            if not isinstance(raw, dict):
-                continue
-            pid = str(raw.get("id") or f"profile-{idx + 1}").strip()
-            prev = existing_by_id.get(pid, {})
-            clear_key = bool(raw.get("clear_key", False))
-            incoming_key = str(raw.get("api_key") or "").strip()
-            if clear_key:
-                final_key = ""
-            elif incoming_key:
-                final_key = incoming_key
-            else:
-                final_key = str(prev.get("api_key") or "").strip()
+    if _is_object_list(incoming_profiles):
+        if incoming_profiles:
+            merged_profiles: list[RuntimeApiProfile] = []
+            for idx, item in enumerate(incoming_profiles):
+                if not isinstance(item, dict):
+                    continue
+                raw = _CONFIG_DICT_ADAPTER.validate_python(item)
+                pid = str(raw.get("id") or f"profile-{idx + 1}").strip()
+                prev = existing_by_id.get(pid)
+                clear_key = bool(raw.get("clear_key", False))
+                incoming_key = str(raw.get("api_key") or "").strip()
+                if clear_key:
+                    final_key = ""
+                elif incoming_key:
+                    final_key = incoming_key
+                else:
+                    final_key = prev["api_key"].strip() if prev else ""
 
-            merged_profiles.append(
-                _normalize_profile(
-                    {
-                        "id": pid,
-                        "name": raw.get("name"),
-                        "provider": raw.get("provider"),
-                        "base_url": raw.get("base_url"),
-                        "api_key": final_key,
-                        "is_default": raw.get("is_default", False),
-                    },
-                    idx,
+                merged_profiles.append(
+                    _normalize_profile(
+                        {
+                            "id": pid,
+                            "name": raw.get("name"),
+                            "provider": raw.get("provider"),
+                            "base_url": raw.get("base_url"),
+                            "api_key": final_key,
+                            "is_default": raw.get("is_default", False),
+                        },
+                        idx,
+                    )
                 )
-            )
-        if merged_profiles:
-            current["api_profiles"] = _ensure_single_default(merged_profiles)
+            if merged_profiles:
+                current["api_profiles"] = _ensure_single_default(merged_profiles)
 
-    for k, v in updates.items():
-        if k not in ("api_profiles", "workflow") and k in current and v is not None:
-            current[k] = v
+    _apply_runtime_fields(current, updates, ignore_empty=False)
 
-    if "workflow" in updates and isinstance(updates["workflow"], dict):
-        current["workflow"] = _normalize_workflow(updates["workflow"])
+    workflow_update = updates.get("workflow")
+    if isinstance(workflow_update, dict):
+        current["workflow"] = _normalize_workflow(
+            _CONFIG_DICT_ADAPTER.validate_python(workflow_update)
+        )
 
-    if not isinstance(incoming_profiles, list):
-        profiles = current.get("api_profiles", [])
+    if not _is_object_list(incoming_profiles):
+        profiles = current["api_profiles"]
         if "gemini_api_key" in updates:
             for p in profiles:
                 if p["provider"] == "gemini":
@@ -353,14 +447,14 @@ _TASK_LABELS = {
 def resolve_llm_credential_pool(task: str = "") -> tuple[str, list[str], str, str, float]:
     """Resolve task-specific API profile credentials, fallback keys, model, and temperature strictly from Workflow."""
     cfg = load_runtime_config()
-    profiles: list[dict[str, Any]] = cfg.get("api_profiles") or []
-    workflow = cfg.get("workflow") or {}
+    profiles = cfg["api_profiles"]
+    workflow = cfg["workflow"]
     step = workflow.get(task) if task else None
-    if not isinstance(step, dict):
+    if step is None:
         raise ValueError(f"Bước Workflow '{task}' không hợp lệ.")
 
     task_label = _TASK_LABELS.get(task, task)
-    step_profile_id = str(step.get("profile_id") or "").strip()
+    step_profile_id = step["profile_id"]
     if not step_profile_id:
         raise ValueError(
             f"Chưa chọn API Key cho bước '{task_label}' trong Cài đặt hệ thống -> Workflow & Dịch thuật."
@@ -372,14 +466,14 @@ def resolve_llm_credential_pool(task: str = "") -> tuple[str, list[str], str, st
             f"API Key đã gán cho bước '{task_label}' không còn tồn tại. Vui lòng chọn lại trong Workflow."
         )
 
-    resolved_model = str(step.get("model_name") or "").strip()
+    resolved_model = step["model_name"]
     if not resolved_model:
         raise ValueError(
             f"Chưa chọn Model cho bước '{task_label}' trong Cài đặt hệ thống -> Workflow & Dịch thuật."
         )
 
     try:
-        temperature = float(step.get("temperature", 0.3))
+        temperature = float(step["temperature"])
     except (TypeError, ValueError):
         temperature = 0.3
 
@@ -396,7 +490,7 @@ def resolve_llm_credential_pool(task: str = "") -> tuple[str, list[str], str, st
             cand_url = _normalize_url(candidate["base_url"] or "https://api.openai.com/v1")
             if cand_url != norm_target_url:
                 continue
-        k = str(candidate.get("api_key") or "").strip()
+        k = candidate["api_key"].strip()
         if k and k not in seen:
             seen.add(k)
             keys.append(k)

@@ -1,4 +1,4 @@
-from typing import Literal, Optional
+from typing import Literal, NotRequired, Optional, TypedDict
 from pydantic import BaseModel, Field
 
 
@@ -6,6 +6,52 @@ ProviderType = Literal["gemini", "openai"]
 ChapterStatus = Literal["pending", "translating", "done", "error"]
 ChapterType = Literal["prologue", "main", "extra", "note"]
 DuplicateStrategy = Literal["skip", "update_raw", "append"]
+
+
+class MergeChaptersResponse(TypedDict):
+    merged_into_id: int
+    removed_count: int
+    status: Literal["done", "pending"]
+
+
+class SplitChapterResponse(TypedDict):
+    original_chapter_id: int
+    new_chapter_id: int | None
+    new_chapter_index: int
+    was_done: bool
+    affected_done_after: int
+
+
+class TranslateChapterResponse(TypedDict):
+    chapter_id: int
+    chapter_index: int
+    status: Literal["done", "error"]
+    qa_warnings: NotRequired[str]
+    error_message: NotRequired[str]
+
+
+class TranslateBatchResponse(TypedDict):
+    job_id: str
+    total: int
+
+
+class ActiveJobResponse(TypedDict):
+    job_id: str
+    total: int
+    completed: int
+    done: bool
+    cancelled: bool
+
+
+class CancelBatchJobResponse(TypedDict):
+    job_id: str
+    cancelled: bool
+    done: bool
+
+
+class BootstrapStoryBibleResponse(TypedDict):
+    style_prompt: str
+    entities_found: int
 
 
 class ProjectCreate(BaseModel):
@@ -109,12 +155,18 @@ class ImportItemOverride(BaseModel):
     display_label: Optional[str] = None
 
 
+def _new_import_overrides() -> dict[int, ImportItemOverride]:
+    return {}
+
+
 class ImportConfirmRequest(BaseModel):
     preview_id: str = Field(..., min_length=1)
     duplicate_strategy: DuplicateStrategy = "skip"
     selected_temp_ids: Optional[list[int]] = None
     insert_at: Optional[int] = Field(default=None, ge=1)
-    items_override: dict[int, ImportItemOverride] = Field(default_factory=dict)
+    items_override: dict[int, ImportItemOverride] = Field(
+        default_factory=_new_import_overrides
+    )
 
 
 class GlossaryCreate(BaseModel):

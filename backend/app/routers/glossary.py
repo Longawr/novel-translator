@@ -19,7 +19,10 @@ async def list_glossary(project_id: int) -> list[GlossaryOut]:
             (project_id,),
         )
         rows = await cur.fetchall()
-    return [GlossaryOut(**{**dict(r), "is_verified": bool(r["is_verified"])}) for r in rows]
+    return [
+        GlossaryOut.model_validate({**dict(row), "is_verified": bool(row["is_verified"])})
+        for row in rows
+    ]
 
 
 @router.post("/projects/{project_id}/glossary", response_model=GlossaryOut)
@@ -52,7 +55,9 @@ async def upsert_glossary_term(project_id: int, payload: GlossaryCreate) -> Glos
             (project_id, payload.source_term.strip()),
         )
         row = await cur.fetchone()
-    return GlossaryOut(**{**dict(row), "is_verified": bool(row["is_verified"])})
+    if row is None:
+        raise HTTPException(status_code=500, detail="Không thể tải thuật ngữ vừa lưu.")
+    return GlossaryOut.model_validate({**dict(row), "is_verified": bool(row["is_verified"])})
 
 
 @router.post("/projects/{project_id}/glossary/bulk")
@@ -112,7 +117,7 @@ async def update_glossary_term(term_id: int, payload: GlossaryUpdate) -> Glossar
         row = await cur.fetchone()
     if not row:
         raise HTTPException(status_code=404, detail="Không tìm thấy thuật ngữ.")
-    return GlossaryOut(**{**dict(row), "is_verified": bool(row["is_verified"])})
+    return GlossaryOut.model_validate({**dict(row), "is_verified": bool(row["is_verified"])})
 
 
 @router.delete("/glossary/{term_id}")

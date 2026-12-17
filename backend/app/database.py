@@ -1,5 +1,5 @@
 from contextlib import asynccontextmanager
-from typing import AsyncIterator
+from typing import AsyncGenerator
 import aiosqlite
 
 from app.config import DB_PATH, ensure_data_dirs
@@ -106,7 +106,7 @@ async def init_db() -> None:
 
 
 @asynccontextmanager
-async def get_db() -> AsyncIterator[aiosqlite.Connection]:
+async def get_db() -> AsyncGenerator[aiosqlite.Connection, None]:
     """Yield an async SQLite connection with row_factory and foreign keys enabled."""
     ensure_data_dirs()
     db = await aiosqlite.connect(DB_PATH)

@@ -3,11 +3,9 @@ import io
 import re
 from pathlib import Path
 from typing import Any
-from opencc import OpenCC
 
 from app.config import DICTS_DIR
-
-_t2s = OpenCC("t2s")
+from app.core.opencc_converter import t2s_converter as _t2s
 
 
 class TrieNode:

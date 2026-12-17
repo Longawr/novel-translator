@@ -1,14 +1,44 @@
 from pathlib import Path
+from typing import Literal, TypedDict
 from fastapi import APIRouter, File, HTTPException, UploadFile
 
-from app.config import DICTS_DIR, ensure_data_dirs, load_runtime_config, save_runtime_config
+from app.config import (
+    DICTS_DIR,
+    RuntimeApiProfile,
+    RuntimeConfig,
+    ensure_data_dirs,
+    load_runtime_config,
+    save_runtime_config,
+)
 from app.core.cleaner import decode_text_bytes
 from app.core.dictionary import reload_sino_vietnamese_trie
 from app.core.llm_client import list_available_models, test_llm_connection
 from app.database import get_db
-from app.schemas import ApiModelsRequest, ApiTestRequest, SettingsUpdate
+from app.schemas import (
+    ApiModelsRequest,
+    ApiTestRequest,
+    SettingsUpdate,
+    WorkflowConfig,
+)
 
 router = APIRouter(prefix="/settings", tags=["settings"])
+
+
+class FormattedProfile(TypedDict):
+    id: str
+    name: str
+    provider: Literal["gemini", "openai"]
+    base_url: str
+    has_key: bool
+    key_masked: str
+    is_default: bool
+
+
+class FormattedSettings(TypedDict):
+    max_concurrency: int
+    loaded_dict_files: list[str]
+    api_profiles: list[FormattedProfile]
+    workflow: WorkflowConfig
 
 
 def _mask_key(key: str) -> str:
@@ -19,20 +49,20 @@ def _mask_key(key: str) -> str:
     return f"{key[:4]}...{key[-4:]}"
 
 
-def _format_profile(profile: dict) -> dict:
-    key = str(profile.get("api_key") or "").strip()
+def _format_profile(profile: RuntimeApiProfile) -> FormattedProfile:
+    key = profile["api_key"].strip()
     return {
         "id": profile["id"],
         "name": profile["name"],
         "provider": profile["provider"],
-        "base_url": profile.get("base_url", ""),
+        "base_url": profile["base_url"],
         "has_key": bool(key),
         "key_masked": _mask_key(key),
-        "is_default": bool(profile.get("is_default", False)),
+        "is_default": profile["is_default"],
     }
 
 
-def _format_settings(cfg: dict) -> dict:
+def _format_settings(cfg: RuntimeConfig) -> FormattedSettings:
     dict_files = (
         sorted(
             p.name
@@ -42,12 +72,12 @@ def _format_settings(cfg: dict) -> dict:
         if DICTS_DIR.exists()
         else []
     )
-    profiles = [_format_profile(p) for p in (cfg.get("api_profiles") or [])]
+    profiles = [_format_profile(profile) for profile in cfg["api_profiles"]]
     return {
-        "max_concurrency": cfg["max_concurrency"],
+        "max_concurrency": int(cfg["max_concurrency"]),
         "loaded_dict_files": dict_files,
         "api_profiles": profiles,
-        "workflow": cfg["workflow"],
+        "workflow": WorkflowConfig.model_validate(cfg["workflow"]),
     }
 
 
@@ -60,26 +90,26 @@ async def _invalidate_sino_vietnamese_cache() -> None:
 
 
 @router.get("")
-async def get_settings() -> dict:
+async def get_settings() -> FormattedSettings:
     return _format_settings(load_runtime_config())
 
 
 @router.put("")
-async def update_settings(payload: SettingsUpdate) -> dict:
-    updates = payload.model_dump(exclude_none=True)
+async def update_settings(payload: SettingsUpdate) -> FormattedSettings:
+    updates: dict[str, object] = payload.model_dump(exclude_none=True)
     updated = save_runtime_config(updates)
     return _format_settings(updated)
 
 
 @router.post("/reload-dicts")
-async def reload_dictionaries() -> dict:
+async def reload_dictionaries() -> FormattedSettings:
     reload_sino_vietnamese_trie()
     await _invalidate_sino_vietnamese_cache()
     return _format_settings(load_runtime_config())
 
 
 @router.post("/dicts/upload")
-async def upload_dictionary(file: UploadFile = File(...)) -> dict:
+async def upload_dictionary(file: UploadFile = File(...)) -> FormattedSettings:
     safe_name = Path(file.filename or "").name.strip()
     if not safe_name or Path(safe_name).suffix.lower() not in (".txt", ".csv"):
         raise HTTPException(status_code=400, detail="Chỉ hỗ trợ file từ điển định dạng .txt hoặc .csv.")
@@ -97,7 +127,7 @@ async def upload_dictionary(file: UploadFile = File(...)) -> dict:
 
 
 @router.delete("/dicts/{filename}")
-async def delete_dictionary(filename: str) -> dict:
+async def delete_dictionary(filename: str) -> FormattedSettings:
     safe_name = Path(filename).name
     if safe_name != filename or Path(safe_name).suffix.lower() not in (".txt", ".csv"):
         raise HTTPException(status_code=400, detail="Tên file không hợp lệ.")
@@ -110,24 +140,32 @@ async def delete_dictionary(filename: str) -> dict:
     return _format_settings(load_runtime_config())
 
 
-def _resolve_target_endpoint(payload: ApiModelsRequest) -> tuple[str, str, str]:
+def _resolve_target_endpoint(
+    payload: ApiModelsRequest,
+) -> tuple[Literal["gemini", "openai"], str, str]:
     cfg = load_runtime_config()
-    profiles = cfg.get("api_profiles") or []
+    profiles = cfg["api_profiles"]
 
-    matched = None
+    matched: RuntimeApiProfile | None = None
     if payload.profile_id:
-        matched = next((p for p in profiles if p["id"] == payload.profile_id), None)
+        matched = next(
+            (profile for profile in profiles if profile["id"] == payload.profile_id),
+            None,
+        )
     elif not payload.provider:
-        matched = next((p for p in profiles if p["is_default"]), profiles[0] if profiles else None)
+        matched = next(
+            (profile for profile in profiles if profile["is_default"]),
+            profiles[0] if profiles else None,
+        )
 
     provider = payload.provider or (matched["provider"] if matched else "gemini")
-    base_url = payload.base_url.strip() or (matched.get("base_url", "") if matched else "")
-    api_key = payload.api_key.strip() or (str(matched.get("api_key") or "").strip() if matched else "")
+    base_url = payload.base_url.strip() or (matched["base_url"] if matched else "")
+    api_key = payload.api_key.strip() or (matched["api_key"].strip() if matched else "")
     return provider, base_url, api_key
 
 
 @router.post("/models")
-async def fetch_models(payload: ApiModelsRequest) -> dict:
+async def fetch_models(payload: ApiModelsRequest) -> dict[str, list[str]]:
     provider, base_url, api_key = _resolve_target_endpoint(payload)
     try:
         models = await list_available_models(
@@ -141,7 +179,7 @@ async def fetch_models(payload: ApiModelsRequest) -> dict:
 
 
 @router.post("/test")
-async def test_api_connection(payload: ApiTestRequest) -> dict:
+async def test_api_connection(payload: ApiTestRequest) -> dict[str, str | bool]:
     provider, base_url, api_key = _resolve_target_endpoint(payload)
     model_name = (payload.model_name or "").strip()
     try:

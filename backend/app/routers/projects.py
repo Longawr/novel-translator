@@ -4,6 +4,8 @@ import time
 import uuid
 from typing import Any
 from urllib.parse import quote
+
+import aiosqlite
 from fastapi import APIRouter, File, Form, HTTPException, Query, UploadFile
 from fastapi.responses import Response
 
@@ -23,6 +25,7 @@ from app.core.exporter import export_project_epub, export_project_txt
 from app.core.translator import bootstrap_project_bible, compute_chapter_qa, get_active_project_job
 from app.database import get_db
 from app.schemas import (
+    BootstrapStoryBibleResponse,
     BootstrapRequest,
     GlobalReplaceRequest,
     ImportConfirmRequest,
@@ -99,7 +102,7 @@ def _parse_uploaded_files(
     return parsed
 
 
-async def _fetch_project_out(db, project_id: int) -> ProjectOut:
+async def _fetch_project_out(db: aiosqlite.Connection, project_id: int) -> ProjectOut:
     cur = await db.execute(
         """
         SELECT p.*,
@@ -115,10 +118,10 @@ async def _fetch_project_out(db, project_id: int) -> ProjectOut:
     row = await cur.fetchone()
     if not row:
         raise HTTPException(status_code=404, detail="Không tìm thấy truyện.")
-    d = dict(row)
-    d["convert_trad_to_simp"] = bool(d["convert_trad_to_simp"])
-    d["done_count"] = d["done_count"] or 0
-    return ProjectOut(**d)
+    project_data = dict(row)
+    project_data["convert_trad_to_simp"] = bool(project_data["convert_trad_to_simp"])
+    project_data["done_count"] = project_data["done_count"] or 0
+    return ProjectOut.model_validate(project_data)
 
 
 @router.get("", response_model=list[ProjectOut])
@@ -136,12 +139,12 @@ async def list_projects() -> list[ProjectOut]:
             """
         )
         rows = await cur.fetchall()
-    result = []
+    result: list[ProjectOut] = []
     for row in rows:
-        d = dict(row)
-        d["convert_trad_to_simp"] = bool(d["convert_trad_to_simp"])
-        d["done_count"] = d["done_count"] or 0
-        result.append(ProjectOut(**d))
+        project_data = dict(row)
+        project_data["convert_trad_to_simp"] = bool(project_data["convert_trad_to_simp"])
+        project_data["done_count"] = project_data["done_count"] or 0
+        result.append(ProjectOut.model_validate(project_data))
     return result
 
 
@@ -163,6 +166,8 @@ async def create_project(payload: ProjectCreate) -> ProjectOut:
             ),
         )
         await db.commit()
+        if cur.lastrowid is None:
+            raise HTTPException(status_code=500, detail="Không thể xác định ID truyện vừa tạo.")
         return await _fetch_project_out(db, cur.lastrowid)
 
 
@@ -177,7 +182,7 @@ async def update_project(project_id: int, payload: ProjectUpdate) -> ProjectOut:
         updates["convert_trad_to_simp"] = 1 if updates["convert_trad_to_simp"] else 0
 
     set_clause = ", ".join(f"{k} = ?" for k in updates)
-    values = [*updates.values(), project_id]
+    values: list[Any] = [*updates.values(), project_id]
     async with get_db() as db:
         await db.execute(f"UPDATE projects SET {set_clause} WHERE id = ?", values)
         await db.commit()
@@ -354,14 +359,17 @@ async def confirm_import_novel(
             "SELECT COALESCE(MAX(chapter_index), 0) AS max_idx FROM chapters WHERE project_id = ?",
             (project_id,),
         )
-        max_idx = (await max_cur.fetchone())["max_idx"]
+        max_row = await max_cur.fetchone()
+        if max_row is None:
+            raise HTTPException(status_code=500, detail="Không thể xác định chương cuối hiện tại.")
+        max_idx = int(max_row["max_idx"])
         insert_pos = (
             min(max(1, payload.insert_at), max_idx + 1)
             if payload.insert_at is not None
             else max_idx + 1
         )
 
-        pending_inserts: list[dict[str, Any]] = []
+        pending_inserts: list[dict[str, str]] = []
         for item in all_items:
             tid = item["temp_id"]
             if tid not in selected_set:
@@ -426,13 +434,16 @@ async def confirm_import_novel(
                     "SELECT COUNT(*) AS cnt FROM chapters WHERE project_id = ? AND chapter_index >= ? AND status = 'done'",
                     (project_id, insert_pos),
                 )
-                affected_done_after = (await done_cur.fetchone())["cnt"]
+                count_row = await done_cur.fetchone()
+                if count_row is None:
+                    raise HTTPException(status_code=500, detail="Không thể đếm số chương đã dịch.")
+                affected_done_after = int(count_row["cnt"])
                 await db.execute(
                     "UPDATE chapters SET chapter_index = chapter_index + ? WHERE project_id = ? AND chapter_index >= ?",
                     (len(pending_inserts), project_id, insert_pos),
                 )
 
-            rows_to_insert = [
+            rows_to_insert: list[tuple[int, int, str, str, str, str, str, str, str]] = [
                 (
                     project_id,
                     insert_pos + offset,
@@ -482,7 +493,10 @@ async def import_novel_file(project_id: int, file: UploadFile = File(...)) -> di
             "SELECT COALESCE(MAX(chapter_index), 0) AS max_idx FROM chapters WHERE project_id = ?",
             (project_id,),
         )
-        start_idx = (await max_cur.fetchone())["max_idx"] + 1
+        max_row = await max_cur.fetchone()
+        if max_row is None:
+            raise HTTPException(status_code=500, detail="Không thể xác định chương cuối hiện tại.")
+        start_idx = int(max_row["max_idx"]) + 1
 
     raw_bytes = await file.read()
     parsed_chapters = _parse_uploaded_files(
@@ -491,7 +505,7 @@ async def import_novel_file(project_id: int, file: UploadFile = File(...)) -> di
     )
 
     async with get_db() as db:
-        rows_to_insert = []
+        rows_to_insert: list[tuple[int, int, str, str, str, str, str, str, str]] = []
         for offset, ch in enumerate(parsed_chapters):
             sino_text = convert_to_sino_vietnamese(ch.content_raw)
             rows_to_insert.append(
@@ -564,7 +578,7 @@ async def export_novel(
 @router.post("/{project_id}/bootstrap")
 async def bootstrap_story_bible_endpoint(
     project_id: int, payload: BootstrapRequest = BootstrapRequest()
-) -> dict:
+) -> BootstrapStoryBibleResponse:
     try:
         return await bootstrap_project_bible(
             project_id=project_id,

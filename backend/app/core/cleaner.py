@@ -3,12 +3,37 @@ import io
 import re
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Optional
+from typing import Iterable, Optional, Protocol, cast
+
 from bs4 import BeautifulSoup
 from ebooklib import ITEM_DOCUMENT, epub
-from opencc import OpenCC
 
-_t2s = OpenCC("t2s")
+from app.core.opencc_converter import t2s_converter as _t2s
+
+
+class EpubItem(Protocol):
+    def get_name(self) -> str:
+        ...
+
+    def get_type(self) -> int:
+        ...
+
+    def get_content(self) -> bytes:
+        ...
+
+    def get_id(self) -> str:
+        ...
+
+
+class EpubBook(Protocol):
+    spine: list[tuple[str, ...] | str] | None
+
+    def get_item_with_id(self, uid: str) -> Optional[EpubItem]:
+        ...
+
+    def get_items_of_type(self, item_type: int) -> Iterable[EpubItem]:
+        ...
+
 
 _CN_DIGITS = {
     "零": 0,
@@ -24,7 +49,13 @@ _CN_DIGITS = {
     "八": 8,
     "九": 9,
 }
-_CN_UNITS = {"十": 10, "百": 100, "千": 1000, "万": 10000}
+_CN_UNITS = {
+    "十": 10,
+    "百": 100,
+    "千": 1000,
+    "万": 10000,
+    "亿": 100000000,
+}
 
 VOLUME_LINE_RE = re.compile(
     r"^\s*(?:"
@@ -104,31 +135,67 @@ def _cn_number_to_int(token: str) -> Optional[int]:
     if token.isdigit():
         return int(token)
     if all(ch in _CN_DIGITS for ch in token):
-        val = 0
+        value = 0
         for ch in token:
-            val = val * 10 + _CN_DIGITS[ch]
-        return val
+            value = value * 10 + _CN_DIGITS[ch]
+        return value
+    if any(ch not in _CN_DIGITS and ch not in _CN_UNITS for ch in token):
+        return None
 
-    total = 0
-    section = 0
-    number = 0
-    for ch in token:
-        if ch in _CN_DIGITS:
-            number = _CN_DIGITS[ch]
-        elif ch in _CN_UNITS:
-            unit = _CN_UNITS[ch]
-            if unit == 10000:
-                section = (section + number) * unit
-                total += section
-                section = 0
-            else:
-                if number == 0 and unit == 10 and section == 0:
-                    number = 1
-                section += number * unit
-            number = 0
-        else:
+    def parse_small_units(value: str) -> Optional[int]:
+        if not value:
             return None
-    return total + section + number
+        if all(ch in _CN_DIGITS for ch in value):
+            digits = 0
+            for ch in value:
+                digits = digits * 10 + _CN_DIGITS[ch]
+            return digits
+
+        total = 0
+        number = 0
+        previous_unit = 10000
+        for ch in value:
+            if ch in _CN_DIGITS:
+                number = _CN_DIGITS[ch]
+            elif ch in ("十", "百", "千"):
+                current_unit = _CN_UNITS[ch]
+                if current_unit >= previous_unit:
+                    return None
+                if number == 0:
+                    number = 1
+                total += number * current_unit
+                number = 0
+                previous_unit = current_unit
+            else:
+                return None
+        return total + number
+
+    def parse_below_yi(value: str) -> Optional[int]:
+        if value.count("万") > 1:
+            return None
+        if "万" not in value:
+            return parse_small_units(value)
+        left, right = value.split("万", 1)
+        left_value = parse_small_units(left or "一")
+        if left_value is None:
+            return None
+        right_value = parse_small_units(right) if right else 0
+        if right_value is None:
+            return None
+        return left_value * 10000 + right_value
+
+    if token.count("亿") > 1:
+        return None
+    if "亿" in token:
+        left, right = token.split("亿", 1)
+        left_value = parse_below_yi(left or "一")
+        if left_value is None:
+            return None
+        right_value = parse_below_yi(right) if right else 0
+        if right_value is None:
+            return None
+        return left_value * 100000000 + right_value
+    return parse_below_yi(token)
 
 
 def classify_chapter_title(title: str) -> tuple[str, str]:
@@ -313,24 +380,28 @@ def split_chapters(
 
     if not chapters and raw_text.strip():
         first_idx = next((idx for idx, ln in enumerate(lines) if ln.strip()), None)
-        first_line = lines[first_idx].strip() if first_idx is not None else ""
-        if first_line and len(first_line) <= 80 and not first_line.endswith(_SENTENCE_END_CHARS):
-            title_raw = first_line
-            body = "\n".join(lines[first_idx + 1 :]).strip() or raw_text.strip()
-        else:
-            title_raw = fallback_title.strip() or (first_line[:80] if first_line else "Chương 1")
-            body = raw_text.strip()
-        chapters.append(_make_chapter(title_raw, body, current_volume, "1"))
+        if first_idx is not None:
+            first_line = lines[first_idx].strip()
+            if first_line and len(first_line) <= 80 and not first_line.endswith(_SENTENCE_END_CHARS):
+                title_raw = first_line
+                body = "\n".join(lines[first_idx + 1 :]).strip() or raw_text.strip()
+            else:
+                title_raw = fallback_title.strip() or (first_line[:80] if first_line else "Chương 1")
+                body = raw_text.strip()
+            chapters.append(_make_chapter(title_raw, body, current_volume, "1"))
 
     return chapters
 
 
 def parse_epub_bytes(raw_bytes: bytes, convert_t2s: bool = True) -> list[ParsedChapter]:
     """Extract ordered chapters from an EPUB binary following book spine order."""
-    book = epub.read_epub(io.BytesIO(raw_bytes))
+    book = cast(
+        EpubBook,
+        epub.read_epub(io.BytesIO(raw_bytes)),  # pyright: ignore[reportUnknownMemberType]
+    )
     chapters: list[ParsedChapter] = []
 
-    ordered_items = []
+    ordered_items: list[EpubItem] = []
     seen_ids: set[str] = set()
     for spine_entry in book.spine or []:
         item_id = spine_entry[0] if isinstance(spine_entry, tuple) else spine_entry
@@ -357,7 +428,12 @@ def parse_epub_bytes(raw_bytes: bytes, convert_t2s: bool = True) -> list[ParsedC
                 heading = tag.get_text(strip=True)
                 break
 
-        paragraphs = [p.get_text(" ", strip=True) for p in soup.find_all(["p", "div"])]
+        block_tags = soup.find_all(["p", "div"])
+        paragraphs = [
+            tag.get_text(" ", strip=True)
+            for tag in block_tags
+            if not tag.find(["p", "div"])
+        ]
         text = "\n".join(p for p in paragraphs if p)
         if not text:
             text = soup.get_text("\n", strip=True)
@@ -395,7 +471,9 @@ def parse_epub_bytes(raw_bytes: bytes, convert_t2s: bool = True) -> list[ParsedC
 
 
 def chunk_text(text: str, max_chars: int = 2400) -> list[str]:
-    """Split chapter body into chunks on paragraph boundaries without breaking sentences."""
+    """Split on paragraph boundaries, hard-splitting any paragraph over max_chars."""
+    if max_chars <= 0:
+        raise ValueError("max_chars must be greater than zero")
     if len(text) <= max_chars:
         return [text]
 
@@ -405,6 +483,21 @@ def chunk_text(text: str, max_chars: int = 2400) -> list[str]:
 
     for para in text.split("\n"):
         para_len = len(para) + 1
+        if para_len > max_chars:
+            if current:
+                chunks.append("\n".join(current))
+                current = []
+                current_len = 0
+
+            remaining = para
+            while len(remaining) > max_chars:
+                chunks.append(remaining[:max_chars])
+                remaining = remaining[max_chars:]
+            if remaining:
+                current = [remaining]
+                current_len = len(remaining) + 1
+            continue
+
         if current and current_len + para_len > max_chars:
             chunks.append("\n".join(current))
             current = [para]

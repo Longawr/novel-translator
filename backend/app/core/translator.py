@@ -4,6 +4,8 @@ import uuid
 from dataclasses import dataclass, field
 from typing import Any
 
+import aiosqlite
+
 from app.config import load_runtime_config, resolve_llm_credential_pool
 from app.core.cleaner import chunk_text
 from app.core.dictionary import filter_relevant_glossary
@@ -15,6 +17,11 @@ from app.core.llm_client import (
 )
 from app.core.qa import HANZI_RE, normalize_output_text, run_qa_checks
 from app.database import get_db
+from app.schemas import BootstrapStoryBibleResponse, TranslateChapterResponse
+
+
+def _new_batch_queues() -> list[asyncio.Queue[dict[str, Any]]]:
+    return []
 
 
 @dataclass
@@ -26,7 +33,9 @@ class BatchJob:
     done: bool = False
     cancelled: bool = False
     created_at: float = field(default_factory=time.time)
-    queues: list[asyncio.Queue[dict[str, Any]]] = field(default_factory=list)
+    queues: list[asyncio.Queue[dict[str, Any]]] = field(
+        default_factory=_new_batch_queues
+    )
 
     def publish(self, event: dict[str, Any]) -> None:
         for q in list(self.queues):
@@ -115,7 +124,8 @@ async def _get_previous_context(
     summary_text = ""
     if sum_rows:
         summary_text = "\n".join(
-            f"Chương {r['chapter_index']}: {r['summary']}" for r in reversed(sum_rows)
+            f"Chương {r['chapter_index']}: {r['summary']}"
+            for r in reversed(list(sum_rows))
         )
 
     tail_text = ""
@@ -126,7 +136,7 @@ async def _get_previous_context(
 
 
 async def _upsert_suggested_entities(
-    db, project_id: int, entities: list[dict[str, str]]
+    db: aiosqlite.Connection, project_id: int, entities: list[dict[str, str]]
 ) -> None:
     """Insert newly discovered entities as unverified and fill missing aliases/notes without overwriting verified terms."""
     for ent in entities:
@@ -157,7 +167,7 @@ async def _upsert_suggested_entities(
 
 async def bootstrap_project_bible(
     project_id: int, sample_chapters: int = 3, overwrite_style: bool = True
-) -> dict[str, Any]:
+) -> BootstrapStoryBibleResponse:
     """Analyze opening chapters to generate style_prompt and seed glossary entries."""
     async with get_db() as db:
         proj_cur = await db.execute("SELECT * FROM projects WHERE id = ?", (project_id,))
@@ -256,7 +266,7 @@ async def translate_single_chapter(
     chapter_id: int,
     use_rolling_summary: bool = True,
     run_polish: bool | None = None,
-) -> dict[str, Any]:
+) -> TranslateChapterResponse:
     """Translate a chapter end-to-end with Two-Tier memory and Multi-Pass QA."""
     async with get_db() as db:
         cur = await db.execute("SELECT * FROM chapters WHERE id = ?", (chapter_id,))
@@ -321,8 +331,8 @@ async def translate_single_chapter(
         unique_glossary = list(all_matched_by_src.values())
 
         # Pass 2: Repair leftover Hanzi lines automatically (if enabled in workflow)
-        workflow_cfg = load_runtime_config().get("workflow", {})
-        repair_enabled = bool(workflow_cfg.get("repair", {}).get("enabled", True))
+        workflow_cfg = load_runtime_config()["workflow"]
+        repair_enabled = workflow_cfg["repair"]["enabled"]
         if repair_enabled and HANZI_RE.search(full_translated):
             repaired = await _auto_repair_leftover_hanzi(
                 full_translated, unique_glossary
@@ -331,7 +341,7 @@ async def translate_single_chapter(
 
         # Pass 3 (optional): Unify tone & glossary across multi-chunk chapter
         effective_polish = (
-            bool(workflow_cfg.get("polish", {}).get("enabled", False))
+            workflow_cfg["polish"]["enabled"]
             if run_polish is None
             else bool(run_polish)
         )
@@ -426,11 +436,11 @@ async def start_batch_job(
     ]
     if targets:
         resolve_llm_credential_pool("translate")
-        workflow_cfg = load_runtime_config().get("workflow", {})
-        if workflow_cfg.get("repair", {}).get("enabled", True):
+        workflow_cfg = load_runtime_config()["workflow"]
+        if workflow_cfg["repair"]["enabled"]:
             resolve_llm_credential_pool("repair")
         effective_polish = (
-            bool(workflow_cfg.get("polish", {}).get("enabled", False))
+            workflow_cfg["polish"]["enabled"]
             if run_polish is None
             else bool(run_polish)
         )
@@ -475,7 +485,7 @@ async def start_batch_job(
                     })
             else:
                 cfg = load_runtime_config()
-                sem = asyncio.Semaphore(max(1, int(cfg.get("max_concurrency", 3))))
+                sem = asyncio.Semaphore(max(1, cfg["max_concurrency"]))
 
                 async def _worker(item: dict[str, Any]) -> None:
                     async with sem:

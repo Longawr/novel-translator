@@ -1,6 +1,6 @@
 import asyncio
 import json
-from typing import AsyncIterator
+from typing import Any, AsyncIterator, Literal
 from fastapi import APIRouter, HTTPException
 from fastapi.responses import StreamingResponse
 
@@ -18,12 +18,18 @@ from app.database import get_db
 from app.schemas import (
     BatchDeleteChaptersRequest,
     BatchTranslateRequest,
+    ActiveJobResponse,
+    CancelBatchJobResponse,
     ChapterDetailOut,
     ChapterMergeRequest,
     ChapterReorderRequest,
     ChapterSplitRequest,
     ChapterSummaryOut,
     ChapterUpdate,
+    MergeChaptersResponse,
+    SplitChapterResponse,
+    TranslateBatchResponse,
+    TranslateChapterResponse,
     TranslateChapterRequest,
 )
 
@@ -135,7 +141,7 @@ async def reorder_chapters(
 async def merge_chapters(
     project_id: int,
     payload: ChapterMergeRequest,
-) -> dict:
+) -> MergeChaptersResponse:
     if get_active_project_job(project_id):
         raise HTTPException(
             status_code=409,
@@ -184,7 +190,7 @@ async def merge_chapters(
                 if tblock:
                     trans_parts.append(tblock)
             new_trans = "\n\n".join(p for p in trans_parts if p).strip()
-            new_status = "done"
+            new_status: Literal["done", "pending"] = "done"
             new_summary = " ".join(
                 (r["summary"] or "").strip() for r in rows if (r["summary"] or "").strip()
             ).strip()
@@ -254,7 +260,7 @@ async def merge_chapters(
 async def split_chapter(
     chapter_id: int,
     payload: ChapterSplitRequest,
-) -> dict:
+) -> SplitChapterResponse:
     async with get_db() as db:
         cur = await db.execute("SELECT * FROM chapters WHERE id = ?", (chapter_id,))
         row = await cur.fetchone()
@@ -311,7 +317,10 @@ async def split_chapter(
             "SELECT COUNT(*) AS cnt FROM chapters WHERE project_id = ? AND chapter_index > ? AND status = 'done'",
             (project_id, chapter["chapter_index"]),
         )
-        affected_done_after = (await done_cur.fetchone())["cnt"]
+        count_row = await done_cur.fetchone()
+        if count_row is None:
+            raise HTTPException(status_code=500, detail="Không thể đếm số chương đã dịch.")
+        affected_done_after = int(count_row["cnt"])
 
         await db.execute(
             """
@@ -398,7 +407,7 @@ async def update_chapter(chapter_id: int, payload: ChapterUpdate) -> ChapterDeta
                     updates["status"] = "done"
 
             set_clause = ", ".join(f"{k} = ?" for k in updates)
-            values = [*updates.values(), chapter_id]
+            values: list[Any] = [*updates.values(), chapter_id]
             await db.execute(f"UPDATE chapters SET {set_clause} WHERE id = ?", values)
             await db.commit()
     return await get_chapter(chapter_id)
@@ -408,7 +417,7 @@ async def update_chapter(chapter_id: int, payload: ChapterUpdate) -> ChapterDeta
 async def translate_chapter_endpoint(
     chapter_id: int,
     payload: TranslateChapterRequest = TranslateChapterRequest(),
-) -> dict:
+) -> TranslateChapterResponse:
     try:
         return await translate_single_chapter(
             chapter_id,
@@ -423,7 +432,7 @@ async def translate_chapter_endpoint(
 async def translate_batch_endpoint(
     project_id: int,
     payload: BatchTranslateRequest,
-) -> dict:
+) -> TranslateBatchResponse:
     if not payload.chapter_ids:
         if payload.start_index is None or payload.end_index is None:
             raise HTTPException(
@@ -451,7 +460,7 @@ async def translate_batch_endpoint(
 
 
 @router.get("/projects/{project_id}/active-job")
-async def get_project_active_job(project_id: int) -> dict | None:
+async def get_project_active_job(project_id: int) -> ActiveJobResponse | None:
     job = get_active_project_job(project_id)
     if not job:
         return None
@@ -465,7 +474,7 @@ async def get_project_active_job(project_id: int) -> dict | None:
 
 
 @router.post("/jobs/{job_id}/cancel")
-async def cancel_batch_job(job_id: str) -> dict:
+async def cancel_batch_job(job_id: str) -> CancelBatchJobResponse:
     job = cancel_job(job_id)
     if not job:
         raise HTTPException(status_code=404, detail="Không tìm thấy tiến trình dịch.")
@@ -478,7 +487,7 @@ async def stream_job_progress(job_id: str) -> StreamingResponse:
     if not job:
         raise HTTPException(status_code=404, detail="Không tìm thấy tiến trình dịch.")
 
-    queue: asyncio.Queue[dict] = asyncio.Queue()
+    queue: asyncio.Queue[dict[str, Any]] = asyncio.Queue()
     job.queues.append(queue)
 
     async def _event_generator() -> AsyncIterator[str]:
