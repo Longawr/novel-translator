@@ -1,0 +1,10 @@
+#!/bin/sh
+
+staged_py=$(git diff --cached --name-only --diff-filter=ACMR -- 'backend/*.py')
+if [ -z "$staged_py" ]; then
+  exit 0
+fi
+
+echo "Running backend Python audit on staged changes..."
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File ./audit-changes.ps1 -Staged
+exit $?
