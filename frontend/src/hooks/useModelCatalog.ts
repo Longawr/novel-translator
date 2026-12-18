@@ -1,10 +1,13 @@
 import { useCallback, useState } from "react";
 import { api } from "../api/client";
-import type { ApiProfile } from "../types";
+import type { ApiProfile, ProviderType } from "../types";
 import {
+  getEndpointModelCacheKey,
   getModelCacheKey,
   getModelSuggestions,
   loadCachedModels,
+  loadCachedModelsForEndpoint,
+  saveCachedModelsForEndpoint,
 } from "../utils/provider";
 
 export function useModelCatalog() {
@@ -51,9 +54,50 @@ export function useModelCatalog() {
     [loadingKey],
   );
 
+  const getModelsForEndpoint = useCallback(
+    (provider: ProviderType | "", baseUrl: string): string[] => {
+      if (!provider) return [];
+      const cacheKey = getEndpointModelCacheKey(provider, baseUrl);
+      const cached = modelsByCacheKey[cacheKey] ?? loadCachedModelsForEndpoint(provider, baseUrl);
+      if (cached.length > 0) return cached;
+      return getModelSuggestions(provider, baseUrl);
+    },
+    [modelsByCacheKey],
+  );
+
+  const refreshModelsForEndpoint = useCallback(
+    async (provider: ProviderType, baseUrl: string): Promise<string[]> => {
+      const cacheKey = getEndpointModelCacheKey(provider, baseUrl);
+      setLoadingKey(cacheKey);
+      try {
+        const res = await api.fetchModels({
+          provider,
+          base_url: baseUrl,
+        });
+        setModelsByCacheKey((prev) => ({ ...prev, [cacheKey]: res.models }));
+        saveCachedModelsForEndpoint(provider, baseUrl, res.models);
+        return res.models;
+      } finally {
+        setLoadingKey((curr) => (curr === cacheKey ? null : curr));
+      }
+    },
+    [],
+  );
+
+  const isRefreshingEndpoint = useCallback(
+    (provider: ProviderType | "", baseUrl: string): boolean => {
+      if (!provider) return false;
+      return loadingKey === getEndpointModelCacheKey(provider, baseUrl);
+    },
+    [loadingKey],
+  );
+
   return {
     getModelsForProfile,
     refreshModelsForProfile,
     isRefreshingProfile,
+    getModelsForEndpoint,
+    refreshModelsForEndpoint,
+    isRefreshingEndpoint,
   };
 }

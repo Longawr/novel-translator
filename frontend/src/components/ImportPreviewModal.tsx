@@ -413,6 +413,16 @@ export function ImportPreviewModal({
             </div>
           </div>
 
+          {existingChapterCount === 0 && !preview && (
+            <p className="text-[11px] text-slate-400">
+              Tối thiểu <strong className="text-slate-200">1 chương</strong> (&gt;30 ký tự) để
+              dịch thẳng. Khuyên nhập từ <strong className="text-slate-200">2–3 chương đầu</strong>{" "}
+              (~6.000–9.000 ký tự) để hệ thống tự{" "}
+              <strong className="text-slate-200">Chuẩn bị văn phong &amp; từ điển</strong> trước khi
+              dịch chương đầu tiên.
+            </p>
+          )}
+
           {sourceMode === "file" ? (
             <div className="flex flex-wrap items-center gap-2">
               <input

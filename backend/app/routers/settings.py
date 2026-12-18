@@ -6,18 +6,32 @@ from app.config import (
     DICTS_DIR,
     RuntimeApiProfile,
     RuntimeConfig,
+    add_api_key_to_pool,
+    check_duplicate_api_key,
+    collect_keys_for_endpoint,
     ensure_data_dirs,
+    is_local_openai_url,
     load_runtime_config,
     save_runtime_config,
 )
 from app.core.cleaner import decode_text_bytes
-from app.core.dictionary import reload_sino_vietnamese_trie
+from app.core.dictionary import (
+    convert_to_sino_vietnamese,
+    convert_to_sino_vietnamese_tokens,
+    reload_sino_vietnamese_trie,
+    suggest_sino_vietnamese_name,
+    upsert_hanviet_entries,
+)
 from app.core.llm_client import list_available_models, test_llm_connection
 from app.database import get_db
 from app.schemas import (
+    ApiKeyVerifyAddRequest,
     ApiModelsRequest,
     ApiTestRequest,
+    HanVietConvertRequest,
+    HanVietSupplementRequest,
     SettingsUpdate,
+    SinoTokenOut,
     WorkflowConfig,
 )
 
@@ -39,6 +53,21 @@ class FormattedSettings(TypedDict):
     loaded_dict_files: list[str]
     api_profiles: list[FormattedProfile]
     workflow: WorkflowConfig
+
+
+class VerifyAndAddApiKeyResponse(TypedDict):
+    ok: bool
+    message: str
+    models: list[str]
+    settings: FormattedSettings | None
+
+
+class HanVietSupplementResponse(TypedDict):
+    saved_count: int
+    filename: str
+    content_sino_vietnamese: str
+    sino_lines: list[list[SinoTokenOut]]
+    settings: FormattedSettings
 
 
 def _mask_key(key: str) -> str:
@@ -108,6 +137,52 @@ async def reload_dictionaries() -> FormattedSettings:
     return _format_settings(load_runtime_config())
 
 
+@router.post("/hanviet")
+async def convert_hanviet_phrase(payload: HanVietConvertRequest) -> dict[str, str]:
+    return {"sino_vietnamese": suggest_sino_vietnamese_name(payload.text)}
+
+
+@router.post("/hanviet/supplement")
+async def supplement_hanviet_dictionary(
+    payload: HanVietSupplementRequest,
+) -> HanVietSupplementResponse:
+    ensure_data_dirs()
+    pairs = [(entry.source, entry.reading) for entry in payload.entries]
+    saved_count = upsert_hanviet_entries(pairs, filename="hanviet_ai.txt")
+    if saved_count <= 0:
+        raise HTTPException(
+            status_code=400,
+            detail="Không có mục Hán-Việt hợp lệ để bổ sung.",
+        )
+
+    await _invalidate_sino_vietnamese_cache()
+
+    refreshed_sino = ""
+    refreshed_lines: list[list[SinoTokenOut]] = []
+    source_for_preview = payload.raw_text
+    if source_for_preview is None and payload.chapter_id is not None:
+        async with get_db() as db:
+            cur = await db.execute(
+                "SELECT content_raw FROM chapters WHERE id = ?",
+                (payload.chapter_id,),
+            )
+            row = await cur.fetchone()
+        if row is not None and row["content_raw"]:
+            source_for_preview = str(row["content_raw"])
+
+    if source_for_preview:
+        refreshed_sino = convert_to_sino_vietnamese(source_for_preview)
+        refreshed_lines = convert_to_sino_vietnamese_tokens(source_for_preview)
+
+    return {
+        "saved_count": saved_count,
+        "filename": "hanviet_ai.txt",
+        "content_sino_vietnamese": refreshed_sino,
+        "sino_lines": refreshed_lines,
+        "settings": _format_settings(load_runtime_config()),
+    }
+
+
 @router.post("/dicts/upload")
 async def upload_dictionary(file: UploadFile = File(...)) -> FormattedSettings:
     safe_name = Path(file.filename or "").name.strip()
@@ -140,9 +215,9 @@ async def delete_dictionary(filename: str) -> FormattedSettings:
     return _format_settings(load_runtime_config())
 
 
-def _resolve_target_endpoint(
+def _resolve_target_keys(
     payload: ApiModelsRequest,
-) -> tuple[Literal["gemini", "openai"], str, str]:
+) -> tuple[Literal["gemini", "openai"], str, list[str]]:
     cfg = load_runtime_config()
     profiles = cfg["api_profiles"]
 
@@ -158,45 +233,125 @@ def _resolve_target_endpoint(
             profiles[0] if profiles else None,
         )
 
-    provider = payload.provider or (matched["provider"] if matched else "gemini")
-    base_url = payload.base_url.strip() or (matched["base_url"] if matched else "")
-    api_key = payload.api_key.strip() or (matched["api_key"].strip() if matched else "")
-    return provider, base_url, api_key
+    provider: Literal["gemini", "openai"] = payload.provider or (
+        matched["provider"] if matched else "gemini"
+    )
+    raw_url = payload.base_url.strip() or (matched["base_url"] if matched else "")
+    explicit_key = payload.api_key.strip()
+    if explicit_key:
+        resolved_url = "" if provider == "gemini" else (raw_url or "https://api.openai.com/v1")
+        return provider, resolved_url, [explicit_key]
+
+    if matched is not None and payload.profile_id:
+        key = matched["api_key"].strip()
+        resolved_url = "" if provider == "gemini" else (raw_url or "https://api.openai.com/v1")
+        return provider, resolved_url, [key] if key else []
+
+    resolved_url, pool_keys = collect_keys_for_endpoint(profiles, provider, raw_url)
+    return provider, resolved_url, pool_keys
 
 
 @router.post("/models")
 async def fetch_models(payload: ApiModelsRequest) -> dict[str, list[str]]:
-    provider, base_url, api_key = _resolve_target_endpoint(payload)
-    try:
-        models = await list_available_models(
-            provider=provider,
-            api_key=api_key,
-            base_url=base_url,
-        )
-        return {"models": models}
-    except Exception as exc:
-        raise HTTPException(status_code=400, detail=f"Không thể tải danh sách model: {exc}") from exc
+    provider, base_url, candidate_keys = _resolve_target_keys(payload)
+    keys_to_try = candidate_keys or [""]
+    last_exc: Exception | None = None
+    for api_key in keys_to_try:
+        try:
+            models = await list_available_models(
+                provider=provider,
+                api_key=api_key,
+                base_url=base_url,
+            )
+            return {"models": models}
+        except Exception as exc:
+            last_exc = exc
+    raise HTTPException(status_code=400, detail=f"Không thể tải danh sách model: {last_exc}") from last_exc
 
 
 @router.post("/test")
 async def test_api_connection(payload: ApiTestRequest) -> dict[str, str | bool]:
-    provider, base_url, api_key = _resolve_target_endpoint(payload)
+    provider, base_url, candidate_keys = _resolve_target_keys(payload)
     model_name = (payload.model_name or "").strip()
-    try:
-        if model_name:
-            await test_llm_connection(
+    keys_to_try = candidate_keys or [""]
+    last_exc: Exception | None = None
+    for api_key in keys_to_try:
+        try:
+            if model_name:
+                await test_llm_connection(
+                    provider=provider,
+                    api_key=api_key,
+                    base_url=base_url,
+                    model_name=model_name,
+                )
+                return {"ok": True, "message": f"Kết nối thành công ({model_name})."}
+
+            models = await list_available_models(
                 provider=provider,
                 api_key=api_key,
                 base_url=base_url,
-                model_name=model_name,
             )
-            return {"ok": True, "message": f"Kết nối thành công ({model_name})."}
+            return {"ok": True, "message": f"Key hợp lệ (tìm thấy {len(models)} model)."}
+        except Exception as exc:
+            last_exc = exc
+    return {"ok": False, "message": f"Kết nối thất bại: {last_exc}"}
 
+
+@router.post("/api-keys/verify-and-add")
+async def verify_and_add_api_key(payload: ApiKeyVerifyAddRequest) -> VerifyAndAddApiKeyResponse:
+    provider = payload.provider
+    effective_url = "" if provider == "gemini" else payload.base_url.strip()
+    if provider == "openai" and not effective_url:
+        return {
+            "ok": False,
+            "message": "Vui lòng nhập Base URL cho provider OpenAI-compatible.",
+            "models": [],
+            "settings": None,
+        }
+
+    clean_key = payload.api_key.strip()
+    is_local = provider == "openai" and is_local_openai_url(effective_url)
+    if not is_local and not clean_key:
+        return {
+            "ok": False,
+            "message": "Vui lòng nhập API Key.",
+            "models": [],
+            "settings": None,
+        }
+
+    dup_err = check_duplicate_api_key(provider, effective_url, clean_key)
+    if dup_err:
+        return {
+            "ok": False,
+            "message": dup_err,
+            "models": [],
+            "settings": None,
+        }
+
+    try:
         models = await list_available_models(
             provider=provider,
-            api_key=api_key,
-            base_url=base_url,
+            api_key=clean_key,
+            base_url=effective_url,
         )
-        return {"ok": True, "message": f"Key hợp lệ (tìm thấy {len(models)} model)."}
     except Exception as exc:
-        return {"ok": False, "message": f"Kết nối thất bại: {exc}"}
+        return {
+            "ok": False,
+            "message": f"Key không phù hợp hoặc không kết nối được với provider: {exc}",
+            "models": [],
+            "settings": None,
+        }
+
+    updated = add_api_key_to_pool(
+        provider=provider,
+        base_url=effective_url,
+        api_key=clean_key,
+        name=payload.name,
+        is_default=payload.is_default,
+    )
+    return {
+        "ok": True,
+        "message": f"Key hợp lệ (tìm thấy {len(models)} model). Đã tự động thêm vào pool.",
+        "models": models,
+        "settings": _format_settings(updated),
+    }

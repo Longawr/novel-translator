@@ -65,11 +65,55 @@ export interface ImportPreviewResponse {
   failed_urls?: ImportPreviewFailedUrl[];
 }
 
+export interface SinoToken {
+  raw: string;
+  hv: string;
+}
+
 export interface ChapterDetail extends ChapterSummary {
   content_raw: string;
   content_sino_vietnamese: string;
   content_translated: string;
   summary: string;
+  sino_lines?: SinoToken[][];
+}
+
+export interface ChapterSourceLookupResponse {
+  source_phrase: string;
+  source_phrase_hv: string;
+  source_sentence: string;
+  source_sentence_hv: string;
+  note: string;
+}
+
+export interface MissingHanziSuggestion {
+  char: string;
+  sino_vietnamese: string;
+}
+
+export interface ChapterTermSuggestResponse {
+  source_term: string;
+  target_term: string;
+  category: string;
+  aliases: string;
+  note: string;
+  sino_vietnamese: string;
+  current_hanviet: string;
+  has_missing_hanviet: boolean;
+  missing_chars: MissingHanziSuggestion[];
+}
+
+export interface HanVietSupplementEntry {
+  source: string;
+  reading: string;
+}
+
+export interface HanVietSupplementResponse {
+  saved_count: number;
+  filename: string;
+  content_sino_vietnamese: string;
+  sino_lines: SinoToken[][];
+  settings: RuntimeSettings;
 }
 
 export interface GlossaryItem {
@@ -83,10 +127,12 @@ export interface GlossaryItem {
   is_verified: boolean;
 }
 
-export type WorkflowTaskKey = "bootstrap" | "translate" | "repair" | "polish";
+export type WorkflowTaskKey = "bootstrap" | "translate" | "repair" | "polish" | "dictionary";
 
 export interface WorkflowStepConfig {
   enabled: boolean;
+  provider: ProviderType | "";
+  base_url: string;
   profile_id: string;
   model_name: string;
   temperature: number;

@@ -2,10 +2,14 @@ import type {
   ActiveJobInfo,
   BatchEvent,
   ChapterDetail,
+  ChapterSourceLookupResponse,
   ChapterSummary,
+  ChapterTermSuggestResponse,
   ChapterType,
   DuplicateStrategy,
   GlossaryItem,
+  HanVietSupplementEntry,
+  HanVietSupplementResponse,
   ImportPreviewResponse,
   Project,
   RuntimeSettings,
@@ -40,6 +44,11 @@ export const api = {
       body: JSON.stringify(payload),
     }),
   reloadDicts: () => request<RuntimeSettings>("/settings/reload-dicts", { method: "POST" }),
+  convertHanViet: (text: string) =>
+    request<{ sino_vietnamese: string }>("/settings/hanviet", {
+      method: "POST",
+      body: JSON.stringify({ text }),
+    }),
   uploadDict: (file: File) => {
     const formData = new FormData();
     formData.append("file", file);
@@ -70,6 +79,22 @@ export const api = {
     model_name?: string;
   }) =>
     request<{ ok: boolean; message: string }>("/settings/test", {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }),
+  verifyAndAddApiKey: (payload: {
+    provider: "gemini" | "openai";
+    base_url: string;
+    api_key: string;
+    name?: string;
+    is_default?: boolean;
+  }) =>
+    request<{
+      ok: boolean;
+      message: string;
+      models: string[];
+      settings: RuntimeSettings | null;
+    }>("/settings/api-keys/verify-and-add", {
       method: "POST",
       body: JSON.stringify(payload),
     }),
@@ -232,6 +257,7 @@ export const api = {
     chapterId: number,
     payload: {
       title_raw?: string;
+      content_raw?: string;
       volume_title?: string;
       chapter_type?: ChapterType;
       display_label?: string;
@@ -255,6 +281,41 @@ export const api = {
         }),
       },
     ),
+  lookupChapterSource: (
+    chapterId: number,
+    payload: {
+      selected_text: string;
+      trans_paragraph: string;
+      raw_context: string;
+    },
+    signal?: AbortSignal,
+  ) =>
+    request<ChapterSourceLookupResponse>(`/chapters/${chapterId}/lookup-source`, {
+      method: "POST",
+      body: JSON.stringify(payload),
+      signal,
+    }),
+  suggestChapterTerm: (
+    chapterId: number,
+    payload: {
+      source_term: string;
+      selected_translation?: string;
+      raw_context?: string;
+    },
+  ) =>
+    request<ChapterTermSuggestResponse>(`/chapters/${chapterId}/suggest-term`, {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }),
+  supplementHanViet: (payload: {
+    entries: HanVietSupplementEntry[];
+    chapter_id?: number;
+    raw_text?: string;
+  }) =>
+    request<HanVietSupplementResponse>("/settings/hanviet/supplement", {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }),
   startBatchTranslate: (
     projectId: number,
     payload: {

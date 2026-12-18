@@ -99,15 +99,26 @@ class ChapterSummaryOut(BaseModel):
     display_label: str = ""
 
 
+class SinoTokenOut(TypedDict):
+    raw: str
+    hv: str
+
+
+def _new_sino_lines() -> list[list[SinoTokenOut]]:
+    return []
+
+
 class ChapterDetailOut(ChapterSummaryOut):
     content_raw: str
     content_sino_vietnamese: str
     content_translated: str
     summary: str
+    sino_lines: list[list[SinoTokenOut]] = Field(default_factory=_new_sino_lines)
 
 
 class ChapterUpdate(BaseModel):
     title_raw: Optional[str] = None
+    content_raw: Optional[str] = None
     volume_title: Optional[str] = None
     chapter_type: Optional[ChapterType] = None
     display_label: Optional[str] = None
@@ -257,9 +268,15 @@ class ApiProfileIn(BaseModel):
 
 class WorkflowStepConfig(BaseModel):
     enabled: bool = True
+    provider: Literal["", "gemini", "openai"] = ""
+    base_url: str = ""
     profile_id: str = ""
     model_name: str = ""
     temperature: float = Field(default=0.3, ge=0.0, le=1.5)
+
+
+def _default_dictionary_step() -> WorkflowStepConfig:
+    return WorkflowStepConfig(enabled=False, temperature=0.1)
 
 
 class WorkflowConfig(BaseModel):
@@ -274,6 +291,9 @@ class WorkflowConfig(BaseModel):
     )
     polish: WorkflowStepConfig = Field(
         default_factory=lambda: WorkflowStepConfig(enabled=False, temperature=0.3)
+    )
+    dictionary: WorkflowStepConfig = Field(
+        default_factory=_default_dictionary_step
     )
 
 
@@ -292,3 +312,63 @@ class ApiModelsRequest(BaseModel):
 
 class ApiTestRequest(ApiModelsRequest):
     model_name: Optional[str] = None
+
+
+class ApiKeyVerifyAddRequest(BaseModel):
+    provider: ProviderType
+    base_url: str = ""
+    api_key: str = ""
+    name: str = ""
+    is_default: bool = False
+
+
+class HanVietConvertRequest(BaseModel):
+    text: str = Field(..., min_length=1, max_length=200)
+
+
+class HanVietSupplementEntry(BaseModel):
+    source: str = Field(..., min_length=1, max_length=80)
+    reading: str = Field(..., min_length=1, max_length=200)
+
+
+class HanVietSupplementRequest(BaseModel):
+    entries: list[HanVietSupplementEntry] = Field(..., min_length=1, max_length=50)
+    chapter_id: Optional[int] = None
+    raw_text: Optional[str] = Field(default=None, max_length=150000)
+
+
+class MissingHanziSuggestion(TypedDict):
+    char: str
+    sino_vietnamese: str
+
+
+class ChapterTermSuggestRequest(BaseModel):
+    source_term: str = Field(..., min_length=1, max_length=400)
+    selected_translation: str = Field(default="", max_length=300)
+    raw_context: str = Field(default="", max_length=8000)
+
+
+class ChapterTermSuggestResponse(TypedDict):
+    source_term: str
+    target_term: str
+    category: str
+    aliases: str
+    note: str
+    sino_vietnamese: str
+    current_hanviet: str
+    has_missing_hanviet: bool
+    missing_chars: list[MissingHanziSuggestion]
+
+
+class ChapterSourceLookupRequest(BaseModel):
+    selected_text: str = Field(..., min_length=1, max_length=500)
+    trans_paragraph: str = Field(default="", max_length=8000)
+    raw_context: str = Field(default="", max_length=8000)
+
+
+class ChapterSourceLookupResponse(TypedDict):
+    source_phrase: str
+    source_phrase_hv: str
+    source_sentence: str
+    source_sentence_hv: str
+    note: str

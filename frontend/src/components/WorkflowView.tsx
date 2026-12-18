@@ -1,9 +1,8 @@
 import { Fragment, useEffect, useState } from "react";
 import {
-  AlertCircle,
   ArrowDown,
   BookOpenCheck,
-  CheckCircle2,
+  BookPlus,
   Languages,
   Loader2,
   RefreshCw,
@@ -15,13 +14,18 @@ import {
 import { api } from "../api/client";
 import { useModelCatalog } from "../hooks/useModelCatalog";
 import type {
-  ApiProfile,
+  ProviderType,
   RuntimeSettings,
   WorkflowConfig,
   WorkflowStepConfig,
   WorkflowTaskKey,
 } from "../types";
-import { getProviderLabel } from "../utils/provider";
+import {
+  buildWorkflowProviderOptions,
+  endpointKey,
+  getProviderLabel,
+  isEndpointReady,
+} from "../utils/provider";
 import { AlertBanner } from "./ui/AlertBanner";
 import { BTN_PRIMARY, INPUT_SM_CLASS } from "./ui/styles";
 
@@ -92,13 +96,60 @@ const WORKFLOW_STEPS: StepMeta[] = [
     optional: true,
     icon: Sparkles,
   },
+  {
+    key: "dictionary",
+    stepNumber: 5,
+    title: "Tra cứu & Bổ sung từ điển (AI)",
+    subtitle:
+      "Dùng khi bôi đen từ cần bổ sung vào Glossary/Hán-Việt hoặc đối chiếu cụm từ gốc trong trình biên tập.",
+    recommendation:
+      "Nếu tắt, hệ thống tự dùng model của bước Sửa sót chữ Hán hoặc Dịch chính. Khi bật, nên chọn model nhanh (temperature 0.1–0.2).",
+    optional: true,
+    icon: BookPlus,
+  },
 ];
 
 const DEFAULT_WORKFLOW: WorkflowConfig = {
-  bootstrap: { enabled: true, profile_id: "", model_name: "", temperature: 0.2 },
-  translate: { enabled: true, profile_id: "", model_name: "", temperature: 0.3 },
-  repair: { enabled: true, profile_id: "", model_name: "", temperature: 0.1 },
-  polish: { enabled: false, profile_id: "", model_name: "", temperature: 0.3 },
+  bootstrap: {
+    enabled: true,
+    provider: "",
+    base_url: "",
+    profile_id: "",
+    model_name: "",
+    temperature: 0.2,
+  },
+  translate: {
+    enabled: true,
+    provider: "",
+    base_url: "",
+    profile_id: "",
+    model_name: "",
+    temperature: 0.3,
+  },
+  repair: {
+    enabled: true,
+    provider: "",
+    base_url: "",
+    profile_id: "",
+    model_name: "",
+    temperature: 0.1,
+  },
+  polish: {
+    enabled: false,
+    provider: "",
+    base_url: "",
+    profile_id: "",
+    model_name: "",
+    temperature: 0.3,
+  },
+  dictionary: {
+    enabled: false,
+    provider: "",
+    base_url: "",
+    profile_id: "",
+    model_name: "",
+    temperature: 0.1,
+  },
 };
 
 export function WorkflowView({
@@ -107,7 +158,9 @@ export function WorkflowView({
   onDirtyChange,
   embedded = false,
 }: Props) {
-  const [draft, setDraft] = useState<WorkflowConfig>(settings?.workflow ?? DEFAULT_WORKFLOW);
+  const [draft, setDraft] = useState<WorkflowConfig>(() =>
+    settings?.workflow ? { ...DEFAULT_WORKFLOW, ...settings.workflow } : DEFAULT_WORKFLOW,
+  );
   const [maxConcurrency, setMaxConcurrency] = useState<number>(settings?.max_concurrency ?? 3);
   const [saving, setSaving] = useState(false);
   const [notice, setNotice] = useState("");
@@ -115,12 +168,15 @@ export function WorkflowView({
 
   const [testingStep, setTestingStep] = useState<WorkflowTaskKey | null>(null);
   const [stepTests, setStepTests] = useState<Partial<Record<WorkflowTaskKey, TestResult>>>({});
+  const [customModelSteps, setCustomModelSteps] = useState<Partial<Record<WorkflowTaskKey, boolean>>>(
+    {},
+  );
 
-  const { getModelsForProfile, refreshModelsForProfile, isRefreshingProfile } = useModelCatalog();
+  const { getModelsForEndpoint, refreshModelsForEndpoint, isRefreshingEndpoint } = useModelCatalog();
 
   useEffect(() => {
     if (settings?.workflow) {
-      setDraft(settings.workflow);
+      setDraft({ ...DEFAULT_WORKFLOW, ...settings.workflow });
     }
     if (typeof settings?.max_concurrency === "number") {
       setMaxConcurrency(settings.max_concurrency);
@@ -128,6 +184,7 @@ export function WorkflowView({
   }, [settings]);
 
   const profiles = settings?.api_profiles ?? [];
+  const providerOptions = buildWorkflowProviderOptions(profiles, draft);
 
   const safeDraftConcurrency = Math.min(10, Math.max(1, Number(maxConcurrency) || 1));
   const isDirty =
@@ -139,9 +196,19 @@ export function WorkflowView({
     onDirtyChange?.(isDirty);
   }, [isDirty, onDirtyChange]);
 
-  const resolveStepProfile = (step: WorkflowStepConfig): ApiProfile | null => {
-    if (!step.profile_id) return null;
-    return profiles.find((p) => p.id === step.profile_id) ?? null;
+  const resolveStepEndpoint = (
+    step: WorkflowStepConfig,
+  ): { provider: ProviderType | ""; baseUrl: string } => {
+    if (step.provider) {
+      return { provider: step.provider, baseUrl: step.base_url };
+    }
+    if (step.profile_id) {
+      const matched = profiles.find((p) => p.id === step.profile_id);
+      if (matched) {
+        return { provider: matched.provider, baseUrl: matched.base_url };
+      }
+    }
+    return { provider: "", baseUrl: "" };
   };
 
   const updateStep = (key: WorkflowTaskKey, patch: Partial<WorkflowStepConfig>) => {
@@ -162,9 +229,13 @@ export function WorkflowView({
     for (const meta of WORKFLOW_STEPS) {
       const step = draft[meta.key];
       if (!step.enabled) continue;
-      const profile = resolveStepProfile(step);
-      if (!profile) {
-        return `Bước "${meta.title}" đang bật nhưng chưa chọn API Key hợp lệ.`;
+      const { provider, baseUrl } = resolveStepEndpoint(step);
+      if (!provider) {
+        return `Bước "${meta.title}" đang bật nhưng chưa chọn Provider.`;
+      }
+      if (!isEndpointReady(profiles, provider, baseUrl)) {
+        const label = getProviderLabel(provider, baseUrl);
+        return `Bước "${meta.title}" đang bật nhưng provider "${label}" chưa có API Key hợp lệ trong tab API Key.`;
       }
       if (!step.model_name.trim()) {
         return `Bước "${meta.title}" đang bật nhưng chưa chọn Model.`;
@@ -231,11 +302,11 @@ export function WorkflowView({
   };
 
   const handleFetchModelsForStep = async (key: WorkflowTaskKey) => {
-    const profile = resolveStepProfile(draft[key]);
-    if (!profile) return;
+    const { provider, baseUrl } = resolveStepEndpoint(draft[key]);
+    if (!provider) return;
     setError("");
     try {
-      const models = await refreshModelsForProfile(profile);
+      const models = await refreshModelsForEndpoint(provider, baseUrl);
       if (models.length === 0) {
         setStepTests((prev) => ({
           ...prev,
@@ -255,9 +326,9 @@ export function WorkflowView({
 
   const handleTestStep = async (key: WorkflowTaskKey) => {
     const step = draft[key];
-    const profile = resolveStepProfile(step);
+    const { provider, baseUrl } = resolveStepEndpoint(step);
     const modelToTest = step.model_name.trim();
-    if (!profile || !modelToTest) return;
+    if (!provider || !modelToTest) return;
 
     setTestingStep(key);
     setStepTests((prev) => {
@@ -267,9 +338,8 @@ export function WorkflowView({
     });
     try {
       const res = await api.testApiConnection({
-        profile_id: profile.id,
-        provider: profile.provider,
-        base_url: profile.base_url,
+        provider,
+        base_url: baseUrl,
         model_name: modelToTest,
       });
       setStepTests((prev) => ({ ...prev, [key]: res }));
@@ -296,7 +366,8 @@ export function WorkflowView({
               Workflow dịch thuật theo từng công việc
             </h3>
             <p className="mt-1 text-xs text-slate-400">
-              Mọi bước đang bật dùng trực tiếp API Key, Model và Temperature cấu hình tại đây.
+              Chọn Provider, Model và Temperature cho từng bước; hệ thống tự lấy các key hợp lệ
+              trong pool của Provider đó để chạy và xoay vòng khi gặp lỗi.
             </p>
             <div className="mt-3 flex flex-wrap items-center gap-1.5">
               <span className="text-[11px] text-slate-400">Mẫu nhanh:</span>
@@ -347,14 +418,21 @@ export function WorkflowView({
           {WORKFLOW_STEPS.map((meta, idx) => {
             const step = draft[meta.key];
             const Icon = meta.icon;
-            const resolvedProfile = resolveStepProfile(step);
-            const modelChoices = getModelsForProfile(resolvedProfile);
+            const { provider, baseUrl } = resolveStepEndpoint(step);
+            const selectedEndpointKey = endpointKey(provider, baseUrl);
+            const endpointReady = isEndpointReady(profiles, provider, baseUrl);
+            const modelChoices = getModelsForEndpoint(provider, baseUrl);
+            const currentModel = step.model_name.trim();
+            const effectiveModelChoices =
+              currentModel && !modelChoices.includes(currentModel)
+                ? [currentModel, ...modelChoices]
+                : modelChoices;
+            const isCustomModel = Boolean(customModelSteps[meta.key]);
             const testRes = stepTests[meta.key];
             const isTesting = testingStep === meta.key;
-            const isFetching = isRefreshingProfile(resolvedProfile);
-            const datalistId = `workflow-models-${meta.key}`;
+            const isFetching = isRefreshingEndpoint(provider, baseUrl);
             const stepIncomplete =
-              step.enabled && (!resolvedProfile || !step.model_name.trim());
+              step.enabled && (!provider || !endpointReady || !currentModel);
 
             return (
               <Fragment key={meta.key}>
@@ -368,8 +446,8 @@ export function WorkflowView({
                       : "border-slate-800/70 bg-slate-950/60 opacity-75"
                   }`}
                 >
-                  <div className="mb-3 flex flex-wrap items-start justify-between gap-3">
-                    <div className="flex items-start gap-3">
+                  <div className="mb-3 flex flex-col gap-3 sm:flex-row sm:items-start sm:justify-between">
+                    <div className="flex min-w-0 flex-1 items-start gap-3">
                       <div
                         className={`mt-0.5 flex h-8 w-8 shrink-0 items-center justify-center rounded-lg border text-xs font-semibold ${
                           step.enabled
@@ -379,7 +457,7 @@ export function WorkflowView({
                       >
                         <Icon className="h-4 w-4" />
                       </div>
-                      <div>
+                      <div className="min-w-0 flex-1">
                         <div className="flex flex-wrap items-center gap-2">
                           <span className="rounded bg-slate-800 px-1.5 py-0.5 font-mono text-[11px] text-slate-300">
                             Bước {meta.stepNumber}
@@ -392,7 +470,11 @@ export function WorkflowView({
                           )}
                           {stepIncomplete && (
                             <span className="rounded bg-amber-950/80 px-1.5 py-0.5 text-[10px] text-amber-300">
-                              Thiếu API Key / Model
+                              {!provider
+                                ? "Chưa chọn Provider"
+                                : !endpointReady
+                                  ? "Chưa có key cho Provider"
+                                  : "Thiếu Model"}
                             </span>
                           )}
                         </div>
@@ -401,9 +483,9 @@ export function WorkflowView({
                       </div>
                     </div>
 
-                    <div className="flex items-center gap-2">
+                    <div className="flex shrink-0 flex-nowrap items-center gap-2">
                       {meta.optional && (
-                        <label className="inline-flex cursor-pointer items-center gap-2 rounded-lg border border-slate-700 bg-slate-950 px-2.5 py-1 text-xs text-slate-200">
+                        <label className="inline-flex shrink-0 cursor-pointer items-center gap-2 whitespace-nowrap rounded-lg border border-slate-700 bg-slate-950 px-2.5 py-1 text-xs text-slate-200">
                           <input
                             type="checkbox"
                             checked={step.enabled}
@@ -416,16 +498,19 @@ export function WorkflowView({
 
                       <button
                         type="button"
-                        disabled={isTesting || !resolvedProfile || !step.enabled || !step.model_name.trim()}
+                        disabled={
+                          isTesting || !provider || !endpointReady || !step.enabled || !step.model_name.trim()
+                        }
                         onClick={() => void handleTestStep(meta.key)}
-                        className="inline-flex items-center gap-1 rounded-lg border border-slate-700 bg-slate-950 px-2.5 py-1 text-xs font-medium text-slate-200 transition-colors hover:border-sky-500 hover:text-white focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-sky-500 disabled:opacity-50"
+                        title="Gửi request kiểm tra kết nối tới model đang chọn"
+                        className="inline-flex shrink-0 items-center gap-1 whitespace-nowrap rounded-lg border border-slate-700 bg-slate-950 px-2.5 py-1 text-xs font-medium text-slate-200 transition-colors hover:border-sky-500 hover:text-white focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-sky-500 disabled:opacity-50"
                       >
                         {isTesting ? (
                           <Loader2 className="h-3 w-3 animate-spin" />
                         ) : (
                           <Wifi className="h-3 w-3" />
                         )}
-                        Test bước này
+                        Kiểm tra kết nối
                       </button>
                     </div>
                   </div>
@@ -433,28 +518,36 @@ export function WorkflowView({
                   <div className="grid grid-cols-1 gap-3 md:grid-cols-12">
                     <div className="md:col-span-5">
                       <label
-                        htmlFor={`wf-profile-${meta.key}`}
+                        htmlFor={`wf-provider-${meta.key}`}
                         className="mb-1 block text-[11px] font-medium text-slate-400"
                       >
-                        API Key / Provider
+                        Provider
                       </label>
                       <select
-                        id={`wf-profile-${meta.key}`}
+                        id={`wf-provider-${meta.key}`}
                         disabled={!step.enabled}
-                        value={step.profile_id}
-                        onChange={(e) =>
+                        value={selectedEndpointKey}
+                        onChange={(e) => {
+                          const picked = providerOptions.find((o) => o.key === e.target.value);
+                          setCustomModelSteps((prev) => ({ ...prev, [meta.key]: false }));
                           updateStep(meta.key, {
-                            profile_id: e.target.value,
+                            provider: picked ? picked.provider : "",
+                            base_url: picked ? picked.baseUrl : "",
+                            profile_id: "",
                             model_name: "",
-                          })
-                        }
+                          });
+                        }}
                         className={INPUT_SM_CLASS}
                       >
-                        <option value="">-- Chọn API Key --</option>
-                        {profiles.map((p) => (
-                          <option key={p.id} value={p.id}>
-                            {getProviderLabel(p.provider, p.base_url)}
-                            {p.key_masked ? ` (${p.key_masked})` : " (Local / Chưa có key)"}
+                        <option value="">-- Chọn Provider --</option>
+                        {providerOptions.map((opt) => (
+                          <option key={opt.key} value={opt.key}>
+                            {opt.label}
+                            {opt.isLocal
+                              ? " (Local)"
+                              : opt.readyCount > 0
+                                ? ` (${opt.readyCount} key)`
+                                : " (chưa có key)"}
                           </option>
                         ))}
                       </select>
@@ -468,28 +561,58 @@ export function WorkflowView({
                         Model cho bước này
                       </label>
                       <div className="flex items-center gap-1.5">
-                        <input
-                          id={`wf-model-${meta.key}`}
-                          type="text"
-                          list={datalistId}
-                          disabled={!step.enabled || !resolvedProfile}
-                          value={step.model_name}
-                          onChange={(e) => updateStep(meta.key, { model_name: e.target.value })}
-                          placeholder={
-                            resolvedProfile
-                              ? "Nhập hoặc chọn tên model..."
-                              : "Chọn API Key trước..."
-                          }
-                          className={INPUT_SM_CLASS}
-                        />
-                        <datalist id={datalistId}>
-                          {modelChoices.map((m) => (
-                            <option key={m} value={m} />
-                          ))}
-                        </datalist>
+                        {isCustomModel && provider ? (
+                          <>
+                            <input
+                              id={`wf-model-${meta.key}`}
+                              type="text"
+                              disabled={!step.enabled}
+                              value={step.model_name}
+                              onChange={(e) => updateStep(meta.key, { model_name: e.target.value })}
+                              placeholder="Nhập tên model..."
+                              className={INPUT_SM_CLASS}
+                            />
+                            <button
+                              type="button"
+                              disabled={!step.enabled}
+                              onClick={() =>
+                                setCustomModelSteps((prev) => ({ ...prev, [meta.key]: false }))
+                              }
+                              className="shrink-0 rounded-lg border border-slate-700 bg-slate-950 px-2 py-1.5 text-[11px] text-slate-300 hover:border-sky-500 hover:text-white disabled:opacity-50"
+                            >
+                              Danh sách
+                            </button>
+                          </>
+                        ) : (
+                          <select
+                            id={`wf-model-${meta.key}`}
+                            disabled={!step.enabled || !provider}
+                            value={step.model_name}
+                            onChange={(e) => {
+                              if (e.target.value === "__custom__") {
+                                setCustomModelSteps((prev) => ({ ...prev, [meta.key]: true }));
+                                return;
+                              }
+                              updateStep(meta.key, { model_name: e.target.value });
+                            }}
+                            className={INPUT_SM_CLASS}
+                          >
+                            <option value="">
+                              {provider ? "-- Chọn Model --" : "Chọn Provider trước..."}
+                            </option>
+                            {effectiveModelChoices.map((m) => (
+                              <option key={m} value={m}>
+                                {m}
+                              </option>
+                            ))}
+                            {provider && (
+                              <option value="__custom__">+ Nhập tên model khác...</option>
+                            )}
+                          </select>
+                        )}
                         <button
                           type="button"
-                          disabled={!step.enabled || isFetching || !resolvedProfile}
+                          disabled={!step.enabled || isFetching || !provider || !endpointReady}
                           onClick={() => void handleFetchModelsForStep(meta.key)}
                           title="Làm mới danh sách model"
                           aria-label={`Làm mới danh sách model cho ${meta.title}`}
@@ -526,20 +649,18 @@ export function WorkflowView({
                   </div>
 
                   {testRes && (
-                    <div
-                      className={`mt-3 flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs ${
-                        testRes.ok
-                          ? "border border-emerald-800/60 bg-emerald-950/50 text-emerald-300"
-                          : "border border-red-800/60 bg-red-950/50 text-red-300"
-                      }`}
-                    >
-                      {testRes.ok ? (
-                        <CheckCircle2 className="h-3.5 w-3.5 shrink-0" />
-                      ) : (
-                        <AlertCircle className="h-3.5 w-3.5 shrink-0" />
-                      )}
-                      <span className="break-all">{testRes.message}</span>
-                    </div>
+                    <AlertBanner
+                      variant={testRes.ok ? "success" : "error"}
+                      message={testRes.message}
+                      className="mt-3"
+                      onDismiss={() =>
+                        setStepTests((prev) => {
+                          const next = { ...prev };
+                          delete next[meta.key];
+                          return next;
+                        })
+                      }
+                    />
                   )}
                 </section>
 

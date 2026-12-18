@@ -1,5 +1,15 @@
 import { useCallback, useEffect, useMemo, useState } from "react";
-import { Check, Loader2, Plus, Replace, Save, Sparkles, Trash2, Upload } from "lucide-react";
+import {
+  ArrowRight,
+  Check,
+  Loader2,
+  Plus,
+  Replace,
+  Save,
+  Sparkles,
+  Trash2,
+  Upload,
+} from "lucide-react";
 import { api } from "../api/client";
 import type { GlossaryItem, Project } from "../types";
 import { AlertBanner } from "./ui/AlertBanner";
@@ -10,9 +20,10 @@ interface Props {
   project: Project;
   chapterCount: number;
   onProjectUpdated: () => Promise<void>;
+  onGoToChapters?: () => void;
 }
 
-export function GlossaryView({ project, chapterCount, onProjectUpdated }: Props) {
+export function GlossaryView({ project, chapterCount, onProjectUpdated, onGoToChapters }: Props) {
   const [terms, setTerms] = useState<GlossaryItem[]>([]);
   const [loadingTerms, setLoadingTerms] = useState(true);
   const [filter, setFilter] = useState<"all" | "pending" | "verified">("all");
@@ -146,8 +157,11 @@ export function GlossaryView({ project, chapterCount, onProjectUpdated }: Props)
         overwrite_style: true,
       });
       setStylePrompt(res.style_prompt);
+      if (res.entities_found > 0) {
+        setFilter("pending");
+      }
       setStyleMsg(
-        `Đã phân tích xong: cập nhật hướng dẫn văn phong và nạp ${res.entities_found} thực thể vào danh sách chờ duyệt.`,
+        `Đã tạo xong hướng dẫn văn phong và nạp ${res.entities_found} thực thể vào danh sách chờ duyệt.`,
       );
       await Promise.all([loadAll(), onProjectUpdated()]);
     } catch (err) {
@@ -211,8 +225,25 @@ export function GlossaryView({ project, chapterCount, onProjectUpdated }: Props)
               Hướng dẫn văn phong bộ truyện
             </h3>
             <p className="text-xs text-slate-400">
-              Có thể tự nhập hoặc bấm Phân tích tự động để AI đọc các chương đầu và gợi ý bản nháp.
+              Bước chuẩn bị nên chạy trước khi dịch chương đầu tiên (tùy chọn): có thể tự nhập hoặc
+              bấm <strong className="text-slate-200">Chuẩn bị văn phong &amp; từ điển</strong> để
+              AI đọc các chương đầu, tạo hướng dẫn giọng văn/xưng hô và nạp sẵn nhân vật, địa danh,
+              thuật ngữ vào Từ điển. Khuyên dùng ít nhất{" "}
+              <strong className="text-slate-200">3 chương đầu</strong> (~6.000–9.000 ký tự; tối đa
+              3.000 ký tự/chương, tổng mẫu tối đa 9.000 ký tự).
             </p>
+            {chapterCount === 1 && (
+              <p className="mt-1 text-[11px] text-amber-300/90">
+                Hiện mới có 1 chương; có thể dịch thẳng mà không cần chuẩn bị văn phong, hoặc thêm
+                từ 2–3 chương đầu để hệ thống tự chuẩn bị trước khi dịch.
+              </p>
+            )}
+            {chapterCount === 2 && (
+              <p className="mt-1 text-[11px] text-amber-300/90">
+                Hiện có 2 chương; hệ thống sẽ tự chạy chuẩn bị khi dịch chương 1 (hoặc bấm chạy
+                ngay tại đây). Khuyên dùng 3 chương đầu để nhận diện đầy đủ hơn.
+              </p>
+            )}
           </div>
           <div className="flex items-center gap-2 text-xs">
             <span className="text-slate-400">Đọc mẫu</span>
@@ -236,7 +267,7 @@ export function GlossaryView({ project, chapterCount, onProjectUpdated }: Props)
               ) : (
                 <Sparkles className="h-3.5 w-3.5" />
               )}
-              Phân tích tự động
+              {bootstrapping ? "Đang chuẩn bị..." : "Chuẩn bị văn phong & từ điển"}
             </button>
           </div>
         </div>
@@ -245,10 +276,20 @@ export function GlossaryView({ project, chapterCount, onProjectUpdated }: Props)
           rows={4}
           value={stylePrompt}
           onChange={(e) => setStylePrompt(e.target.value)}
-          placeholder="Nhập hướng dẫn văn phong hoặc chạy 'Phân tích tự động'..."
+          placeholder="Nhập hướng dẫn văn phong hoặc bấm 'Chuẩn bị văn phong & từ điển' trước khi dịch..."
           className="w-full rounded-lg border border-slate-700 bg-slate-950 p-3 text-sm leading-6 text-slate-100 focus-visible:border-sky-500 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-sky-500/40"
         />
-        <div className="flex justify-end">
+        <div className="flex flex-wrap items-center justify-end gap-2">
+          {onGoToChapters && (
+            <button
+              type="button"
+              onClick={onGoToChapters}
+              className={BTN_SECONDARY}
+            >
+              Sang tab Chương để dịch
+              <ArrowRight className="h-3.5 w-3.5" />
+            </button>
+          )}
           <button
             type="button"
             disabled={savingStyle}
@@ -386,9 +427,9 @@ export function GlossaryView({ project, chapterCount, onProjectUpdated }: Props)
           <div className="flex gap-1.5 text-xs">
             {(
               [
-                ["all", "Tất cả"],
-                ["pending", "AI đề xuất (chờ duyệt)"],
-                ["verified", "Đã khóa"],
+                ["all", `Tất cả (${terms.length})`],
+                ["pending", `AI đề xuất (${terms.filter((t) => !t.is_verified).length})`],
+                ["verified", `Đã khóa (${terms.filter((t) => t.is_verified).length})`],
               ] as const
             ).map(([key, label]) => (
               <button

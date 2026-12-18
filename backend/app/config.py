@@ -44,6 +44,8 @@ class RuntimeApiProfile(TypedDict):
 
 class WorkflowStep(TypedDict):
     enabled: bool
+    provider: Literal["", "gemini", "openai"]
+    base_url: str
     profile_id: str
     model_name: str
     temperature: float
@@ -84,6 +86,41 @@ def _infer_openai_profile_name(base_url: str) -> str:
 
 def _normalize_url(url: str) -> str:
     return url.strip().rstrip("/").lower()
+
+
+def is_local_openai_url(url: str) -> bool:
+    lowered = url.lower()
+    return "localhost" in lowered or "127.0.0.1" in lowered
+
+
+def collect_keys_for_endpoint(
+    profiles: list[RuntimeApiProfile],
+    provider: Literal["gemini", "openai"],
+    base_url: str,
+) -> tuple[str, list[str]]:
+    """Return (resolved_base_url, deduplicated_api_keys) for a provider/endpoint."""
+    if provider == "gemini":
+        target_url = ""
+        matching = [p for p in profiles if p["provider"] == "gemini"]
+    else:
+        target_url = base_url.strip() or "https://api.openai.com/v1"
+        norm_target = _normalize_url(target_url)
+        matching = [
+            p
+            for p in profiles
+            if p["provider"] == "openai"
+            and _normalize_url(p["base_url"] or "https://api.openai.com/v1") == norm_target
+        ]
+
+    ordered = sorted(matching, key=lambda p: not p["is_default"])
+    keys: list[str] = []
+    seen: set[str] = set()
+    for p in ordered:
+        k = p["api_key"].strip()
+        if k and k not in seen:
+            seen.add(k)
+            keys.append(k)
+    return target_url, keys
 
 
 def _is_object_list(value: object) -> TypeGuard[list[object]]:
@@ -198,32 +235,51 @@ def _get_active_profile(cfg: RuntimeConfig) -> RuntimeApiProfile | None:
 DEFAULT_WORKFLOW: dict[str, WorkflowStep] = {
     "bootstrap": {
         "enabled": True,
+        "provider": "",
+        "base_url": "",
         "profile_id": "",
         "model_name": "",
         "temperature": 0.2,
     },
     "translate": {
         "enabled": True,
+        "provider": "",
+        "base_url": "",
         "profile_id": "",
         "model_name": "",
         "temperature": 0.3,
     },
     "repair": {
         "enabled": True,
+        "provider": "",
+        "base_url": "",
         "profile_id": "",
         "model_name": "",
         "temperature": 0.1,
     },
     "polish": {
         "enabled": False,
+        "provider": "",
+        "base_url": "",
         "profile_id": "",
         "model_name": "",
         "temperature": 0.3,
     },
+    "dictionary": {
+        "enabled": False,
+        "provider": "",
+        "base_url": "",
+        "profile_id": "",
+        "model_name": "",
+        "temperature": 0.1,
+    },
 }
 
 
-def _normalize_workflow(raw: object) -> dict[str, WorkflowStep]:
+def _normalize_workflow(
+    raw: object,
+    profiles: list[RuntimeApiProfile] | None = None,
+) -> dict[str, WorkflowStep]:
     result: dict[str, WorkflowStep] = {}
     src = _CONFIG_DICT_ADAPTER.validate_python(raw) if isinstance(raw, dict) else {}
     for task_key, defaults in DEFAULT_WORKFLOW.items():
@@ -232,6 +288,29 @@ def _normalize_workflow(raw: object) -> dict[str, WorkflowStep]:
             step = {}
         else:
             step = _CONFIG_DICT_ADAPTER.validate_python(step)
+
+        profile_id = str(step.get("profile_id") or "").strip()
+        raw_provider = str(step.get("provider") or "").strip()
+        provider: Literal["", "gemini", "openai"]
+        if raw_provider == "gemini":
+            provider = "gemini"
+        elif raw_provider == "openai":
+            provider = "openai"
+        else:
+            provider = ""
+
+        base_url = str(step.get("base_url") or "").strip()
+        if not provider and profile_id and profiles:
+            matched = next((p for p in profiles if p["id"] == profile_id), None)
+            if matched is not None:
+                provider = matched["provider"]
+                base_url = matched["base_url"]
+
+        if provider == "gemini":
+            base_url = ""
+        elif provider == "openai" and not base_url:
+            base_url = "https://api.openai.com/v1"
+
         raw_temperature = step.get("temperature", defaults["temperature"])
         try:
             if not isinstance(raw_temperature, (str, int, float)):
@@ -242,7 +321,9 @@ def _normalize_workflow(raw: object) -> dict[str, WorkflowStep]:
         temp = max(0.0, min(1.5, round(temp, 2)))
         result[task_key] = {
             "enabled": bool(step.get("enabled", defaults["enabled"])),
-            "profile_id": str(step.get("profile_id") or "").strip(),
+            "provider": provider,
+            "base_url": base_url,
+            "profile_id": profile_id,
             "model_name": str(step.get("model_name") or "").strip(),
             "temperature": temp,
         }
@@ -345,7 +426,7 @@ def load_runtime_config() -> RuntimeConfig:
         profiles = _build_legacy_profiles(base)
 
     base["api_profiles"] = _ensure_single_default(profiles)
-    base["workflow"] = _normalize_workflow(saved.get("workflow"))
+    base["workflow"] = _normalize_workflow(saved.get("workflow"), base["api_profiles"])
     _sync_legacy_fields(base)
     return base
 
@@ -396,7 +477,8 @@ def save_runtime_config(updates: dict[str, object]) -> RuntimeConfig:
     workflow_update = updates.get("workflow")
     if isinstance(workflow_update, dict):
         current["workflow"] = _normalize_workflow(
-            _CONFIG_DICT_ADAPTER.validate_python(workflow_update)
+            _CONFIG_DICT_ADAPTER.validate_python(workflow_update),
+            current["api_profiles"],
         )
 
     if not _is_object_list(incoming_profiles):
@@ -436,16 +518,126 @@ def save_runtime_config(updates: dict[str, object]) -> RuntimeConfig:
     return current
 
 
+def _endpoint_display_name(provider: Literal["gemini", "openai"], base_url: str) -> str:
+    if provider == "gemini":
+        return "Google Gemini"
+    return _infer_openai_profile_name(base_url or "https://api.openai.com/v1")
+
+
+def check_duplicate_api_key(
+    provider: Literal["gemini", "openai"],
+    base_url: str,
+    api_key: str,
+) -> str | None:
+    """Return an error message if the same (provider, endpoint, api_key) already exists."""
+    current = load_runtime_config()
+    target_url = "" if provider == "gemini" else (base_url.strip() or "https://api.openai.com/v1")
+    norm_target = _normalize_url(target_url)
+    clean_key = api_key.strip()
+    is_local = provider == "openai" and is_local_openai_url(target_url)
+
+    for p in current["api_profiles"]:
+        if p["provider"] != provider:
+            continue
+        if provider == "openai":
+            cand_url = _normalize_url(p["base_url"] or "https://api.openai.com/v1")
+            if cand_url != norm_target:
+                continue
+        existing_key = p["api_key"].strip()
+        if clean_key and existing_key == clean_key:
+            return "API Key này đã có trong pool của provider này."
+        if is_local and not clean_key and not existing_key:
+            return "Endpoint local này đã có trong danh sách."
+    return None
+
+
+def add_api_key_to_pool(
+    *,
+    provider: Literal["gemini", "openai"],
+    base_url: str,
+    api_key: str,
+    name: str = "",
+    is_default: bool = False,
+) -> RuntimeConfig:
+    """Add a verified API key to the provider's pool, filling any empty placeholder row first."""
+    current = load_runtime_config()
+    profiles = list(current["api_profiles"])
+    target_url = "" if provider == "gemini" else (base_url.strip() or "https://api.openai.com/v1")
+    norm_target = _normalize_url(target_url)
+    clean_key = api_key.strip()
+    display_name = name.strip() or _endpoint_display_name(provider, target_url)
+
+    placeholder_idx: int | None = None
+    for idx, p in enumerate(profiles):
+        if p["provider"] != provider:
+            continue
+        if provider == "openai":
+            cand_url = _normalize_url(p["base_url"] or "https://api.openai.com/v1")
+            if cand_url != norm_target:
+                continue
+        if not p["api_key"].strip() and not (provider == "openai" and is_local_openai_url(target_url)):
+            placeholder_idx = idx
+            break
+
+    has_ready = any(
+        bool(p["api_key"].strip()) or (p["provider"] == "openai" and is_local_openai_url(p["base_url"]))
+        for p in profiles
+    )
+    make_default = is_default or not has_ready
+
+    if make_default:
+        for p in profiles:
+            p["is_default"] = False
+
+    if placeholder_idx is not None:
+        profiles[placeholder_idx]["name"] = display_name
+        profiles[placeholder_idx]["base_url"] = target_url
+        profiles[placeholder_idx]["api_key"] = clean_key
+        profiles[placeholder_idx]["is_default"] = make_default or profiles[placeholder_idx]["is_default"]
+    else:
+        existing_ids = {p["id"] for p in profiles}
+        base_slug = "gemini" if provider == "gemini" else display_name.lower().replace(" ", "-")
+        slug = "".join(ch if ch.isalnum() or ch == "-" else "-" for ch in base_slug).strip("-") or "key"
+        suffix = len(profiles) + 1
+        pid = f"{slug}-{suffix}"
+        while pid in existing_ids:
+            suffix += 1
+            pid = f"{slug}-{suffix}"
+        profiles.append(
+            _normalize_profile(
+                {
+                    "id": pid,
+                    "name": display_name,
+                    "provider": provider,
+                    "base_url": target_url,
+                    "api_key": clean_key,
+                    "is_default": make_default,
+                },
+                len(profiles),
+            )
+        )
+
+    current["api_profiles"] = _ensure_single_default(profiles)
+    _sync_legacy_fields(current)
+    ensure_data_dirs()
+    SETTINGS_FILE.write_text(
+        json.dumps(current, ensure_ascii=False, indent=2),
+        encoding="utf-8",
+    )
+    return current
+
+
 _TASK_LABELS = {
     "bootstrap": "Phân tích văn phong & Thuật ngữ",
     "translate": "Dịch nội dung chính",
     "repair": "Sửa sót chữ Hán (Pass 2)",
     "polish": "Chuốt văn phong toàn chương (Pass 3)",
+    "dictionary": "Tra cứu & Bổ sung từ điển (AI)",
 }
 
 
 def resolve_llm_credential_pool(task: str = "") -> tuple[str, list[str], str, str, float]:
-    """Resolve task-specific API profile credentials, fallback keys, model, and temperature strictly from Workflow."""
+    """Resolve provider pool credentials, model, and temperature from Workflow step config."""
     cfg = load_runtime_config()
     profiles = cfg["api_profiles"]
     workflow = cfg["workflow"]
@@ -454,45 +646,36 @@ def resolve_llm_credential_pool(task: str = "") -> tuple[str, list[str], str, st
         raise ValueError(f"Bước Workflow '{task}' không hợp lệ.")
 
     task_label = _TASK_LABELS.get(task, task)
-    step_profile_id = step["profile_id"]
-    if not step_profile_id:
+    target_provider = step["provider"]
+    raw_url = step["base_url"]
+
+    if not target_provider and step["profile_id"]:
+        matched = next((p for p in profiles if p["id"] == step["profile_id"]), None)
+        if matched is not None:
+            target_provider = matched["provider"]
+            raw_url = matched["base_url"]
+
+    if not target_provider:
         raise ValueError(
-            f"Chưa chọn API Key cho bước '{task_label}' trong Cài đặt hệ thống -> Workflow & Dịch thuật."
+            f"Chưa chọn Provider cho bước '{task_label}' trong Cài đặt hệ thống -> Workflow & Dịch thuật."
         )
 
-    target = next((p for p in profiles if p["id"] == step_profile_id), None)
-    if not target:
-        raise ValueError(
-            f"API Key đã gán cho bước '{task_label}' không còn tồn tại. Vui lòng chọn lại trong Workflow."
-        )
-
+    target_url, keys = collect_keys_for_endpoint(profiles, target_provider, raw_url)
     resolved_model = step["model_name"]
     if not resolved_model:
         raise ValueError(
             f"Chưa chọn Model cho bước '{task_label}' trong Cài đặt hệ thống -> Workflow & Dịch thuật."
         )
 
+    if not keys and not (target_provider == "openai" and is_local_openai_url(target_url)):
+        provider_label = _endpoint_display_name(target_provider, target_url)
+        raise ValueError(
+            f"Chưa có API Key hợp lệ cho provider '{provider_label}' trong Cài đặt hệ thống -> API Key."
+        )
+
     try:
         temperature = float(step["temperature"])
     except (TypeError, ValueError):
         temperature = 0.3
-
-    target_provider = target["provider"]
-    target_url = target["base_url"] or "https://api.openai.com/v1"
-    norm_target_url = _normalize_url(target_url)
-
-    keys: list[str] = []
-    seen: set[str] = set()
-    for candidate in [target, *profiles]:
-        if candidate["provider"] != target_provider:
-            continue
-        if target_provider == "openai":
-            cand_url = _normalize_url(candidate["base_url"] or "https://api.openai.com/v1")
-            if cand_url != norm_target_url:
-                continue
-        k = candidate["api_key"].strip()
-        if k and k not in seen:
-            seen.add(k)
-            keys.append(k)
 
     return target_provider, keys, target_url, resolved_model, temperature

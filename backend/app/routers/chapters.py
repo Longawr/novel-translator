@@ -5,7 +5,12 @@ from fastapi import APIRouter, HTTPException
 from fastapi.responses import StreamingResponse
 
 from app.core.cleaner import classify_chapter_title, compute_content_hash
-from app.core.dictionary import convert_to_sino_vietnamese
+from app.core.dictionary import (
+    convert_to_sino_vietnamese,
+    convert_to_sino_vietnamese_tokens,
+    filter_relevant_glossary,
+)
+from app.core.source_lookup import lookup_source_segment, suggest_term_entry
 from app.core.translator import (
     cancel_job,
     compute_chapter_qa,
@@ -23,8 +28,12 @@ from app.schemas import (
     ChapterDetailOut,
     ChapterMergeRequest,
     ChapterReorderRequest,
+    ChapterSourceLookupRequest,
+    ChapterSourceLookupResponse,
     ChapterSplitRequest,
     ChapterSummaryOut,
+    ChapterTermSuggestRequest,
+    ChapterTermSuggestResponse,
     ChapterUpdate,
     MergeChaptersResponse,
     SplitChapterResponse,
@@ -377,9 +386,10 @@ async def get_chapter(chapter_id: int) -> ChapterDetailOut:
     if not row:
         raise HTTPException(status_code=404, detail="Không tìm thấy chương.")
     data = dict(row)
-    if not data["content_sino_vietnamese"] and data["content_raw"]:
+    if data["content_raw"]:
         data["content_sino_vietnamese"] = convert_to_sino_vietnamese(data["content_raw"])
-    return ChapterDetailOut(**data)
+        data["sino_lines"] = convert_to_sino_vietnamese_tokens(data["content_raw"])
+    return ChapterDetailOut.model_validate(data)
 
 
 @router.patch("/chapters/{chapter_id}", response_model=ChapterDetailOut)
@@ -398,11 +408,23 @@ async def update_chapter(chapter_id: int, payload: ChapterUpdate) -> ChapterDeta
             if not existing:
                 raise HTTPException(status_code=404, detail="Không tìm thấy chương.")
 
-            if "content_translated" in updates:
-                new_text = updates["content_translated"]
-                updates["qa_warnings"] = await compute_chapter_qa(
-                    existing["project_id"], existing["content_raw"], new_text
+            if "content_raw" in updates:
+                new_raw = str(updates["content_raw"])
+                updates["content_hash"] = compute_content_hash(new_raw)
+                updates["content_sino_vietnamese"] = (
+                    convert_to_sino_vietnamese(new_raw) if new_raw else ""
                 )
+
+            if "content_translated" in updates or "content_raw" in updates:
+                effective_raw = str(updates.get("content_raw", existing["content_raw"]))
+                effective_trans = str(
+                    updates.get("content_translated", existing["content_translated"])
+                )
+                updates["qa_warnings"] = await compute_chapter_qa(
+                    existing["project_id"], effective_raw, effective_trans
+                )
+            if "content_translated" in updates:
+                new_text = str(updates["content_translated"])
                 if new_text.strip() and existing["status"] == "pending":
                     updates["status"] = "done"
 
@@ -426,6 +448,98 @@ async def translate_chapter_endpoint(
         )
     except ValueError as exc:
         raise HTTPException(status_code=404, detail=str(exc))
+
+
+@router.post("/chapters/{chapter_id}/lookup-source")
+async def lookup_chapter_source(
+    chapter_id: int,
+    payload: ChapterSourceLookupRequest,
+) -> ChapterSourceLookupResponse:
+    async with get_db() as db:
+        cur = await db.execute(
+            "SELECT content_raw FROM chapters WHERE id = ?",
+            (chapter_id,),
+        )
+        row = await cur.fetchone()
+    if row is None:
+        raise HTTPException(status_code=404, detail="Không tìm thấy chương.")
+
+    raw_context = payload.raw_context.strip() or str(row["content_raw"] or "")[:4000]
+    try:
+        return await lookup_source_segment(
+            selected_text=payload.selected_text,
+            trans_paragraph=payload.trans_paragraph,
+            raw_context=raw_context,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except RuntimeError as exc:
+        raise HTTPException(status_code=502, detail=str(exc)) from exc
+
+
+def _extract_term_context(full_raw: str, source_term: str, limit: int = 3000) -> str:
+    if not full_raw:
+        return ""
+    term = source_term.strip()
+    if term:
+        matching = [p.strip() for p in full_raw.splitlines() if term in p and p.strip()]
+        if matching:
+            return "\n".join(matching)[:limit]
+    return full_raw[:limit]
+
+
+@router.post("/chapters/{chapter_id}/suggest-term")
+async def suggest_chapter_term(
+    chapter_id: int,
+    payload: ChapterTermSuggestRequest,
+) -> ChapterTermSuggestResponse:
+    async with get_db() as db:
+        cur = await db.execute(
+            """
+            SELECT c.project_id, c.content_raw, p.style_prompt
+            FROM chapters c
+            JOIN projects p ON p.id = c.project_id
+            WHERE c.id = ?
+            """,
+            (chapter_id,),
+        )
+        row = await cur.fetchone()
+        if row is None:
+            raise HTTPException(status_code=404, detail="Không tìm thấy chương.")
+
+        project_id = int(row["project_id"])
+        full_raw = str(row["content_raw"] or "")
+        style_prompt = str(row["style_prompt"] or "")
+        g_cur = await db.execute(
+            "SELECT source_term, target_term, category, aliases, note FROM glossary WHERE project_id = ?",
+            (project_id,),
+        )
+        glossary_rows = [dict(g_row) for g_row in await g_cur.fetchall()]
+
+    raw_context = payload.raw_context.strip() or _extract_term_context(full_raw, payload.source_term)
+    relevant_rows = filter_relevant_glossary(raw_context or payload.source_term, glossary_rows)
+    hint_pool = relevant_rows or glossary_rows[:30]
+    glossary_hints = [
+        (
+            str(item.get("source_term", "")),
+            str(item.get("target_term", "")),
+            str(item.get("category", "character")),
+        )
+        for item in hint_pool
+    ]
+
+    try:
+        return await suggest_term_entry(
+            source_term=payload.source_term,
+            raw_context=raw_context,
+            selected_translation=payload.selected_translation,
+            style_prompt=style_prompt,
+            glossary_hints=glossary_hints,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except RuntimeError as exc:
+        raise HTTPException(status_code=502, detail=str(exc)) from exc
 
 
 @router.post("/projects/{project_id}/translate-batch")

@@ -43,6 +43,15 @@ class BatchJob:
 
 
 _active_jobs: dict[str, BatchJob] = {}
+_bootstrap_locks: dict[int, asyncio.Lock] = {}
+
+
+def _get_bootstrap_lock(project_id: int) -> asyncio.Lock:
+    lock = _bootstrap_locks.get(project_id)
+    if lock is None:
+        lock = asyncio.Lock()
+        _bootstrap_locks[project_id] = lock
+    return lock
 
 
 def _prune_finished_jobs() -> None:
@@ -213,6 +222,44 @@ async def bootstrap_project_bible(
     }
 
 
+async def _ensure_auto_bootstrap_for_first_chapter(project_id: int) -> bool:
+    """Auto-prepare style_prompt and initial glossary before translating chapter 1 when >= 2 chapters exist."""
+    bootstrap_step = load_runtime_config()["workflow"]["bootstrap"]
+    if not bootstrap_step["enabled"]:
+        return False
+    try:
+        resolve_llm_credential_pool("bootstrap")
+    except ValueError:
+        return False
+
+    async with _get_bootstrap_lock(project_id):
+        async with get_db() as db:
+            proj_cur = await db.execute(
+                "SELECT style_prompt FROM projects WHERE id = ?",
+                (project_id,),
+            )
+            proj_row = await proj_cur.fetchone()
+            if not proj_row or str(proj_row["style_prompt"] or "").strip():
+                return False
+
+            cnt_cur = await db.execute(
+                "SELECT COUNT(*) AS cnt FROM chapters WHERE project_id = ?",
+                (project_id,),
+            )
+            cnt_row = await cnt_cur.fetchone()
+            chapter_count = int(cnt_row["cnt"]) if cnt_row is not None else 0
+
+        if chapter_count < 2:
+            return False
+
+        await bootstrap_project_bible(
+            project_id,
+            sample_chapters=min(3, chapter_count),
+            overwrite_style=False,
+        )
+        return True
+
+
 async def _auto_repair_leftover_hanzi(
     translated_text: str,
     glossary: list[dict[str, Any]],
@@ -283,6 +330,8 @@ async def translate_single_chapter(
 
     project_id = chapter["project_id"]
     try:
+        if int(chapter["chapter_index"]) == 1:
+            await _ensure_auto_bootstrap_for_first_chapter(project_id)
         project, glossary = await _load_project_context(project_id)
         if use_rolling_summary:
             prev_summary, prev_tail = await _get_previous_context(
@@ -512,7 +561,16 @@ async def start_batch_job(
                             "total": job.total,
                         })
 
-                await asyncio.gather(*(_worker(item) for item in targets))
+                first_targets = [
+                    item for item in targets if int(item["chapter_index"]) == 1
+                ]
+                later_targets = [
+                    item for item in targets if int(item["chapter_index"]) != 1
+                ]
+                if first_targets:
+                    await asyncio.gather(*(_worker(item) for item in first_targets))
+                if not job.cancelled and later_targets:
+                    await asyncio.gather(*(_worker(item) for item in later_targets))
         finally:
             job.done = True
             job.publish({

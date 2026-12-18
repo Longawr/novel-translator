@@ -77,7 +77,14 @@ VOID_TAGS = {
     "area", "base", "br", "col", "embed", "hr", "img", "input",
     "link", "meta", "param", "source", "track", "wbr",
 }
-SKIP_TEXT_TAGS = {"script", "style", "iframe", "noscript", "svg"}
+SKIP_TEXT_TAGS = {
+    "script", "style", "iframe", "noscript", "svg",
+    # head/title/header/nav/footer là boilerplate của site, không phải
+    # nội dung chương; trước đây fallback lấy root.text() nên dính cả
+    # <title>, breadcrumb và menu vào đầu chương.
+    "head", "title", "header", "nav", "footer", "aside",
+    "form", "button", "select", "option", "input",
+}
 
 
 class ShubaChapterLink(TypedDict):
@@ -139,6 +146,58 @@ class Node:
 
         walk(self)
         return normalize_space(" ".join(parts))
+
+    def lines(self) -> list[str]:
+        """Text tách theo dòng, dòng rỗng "" là ranh giới đoạn.
+
+        Thân chương 69shuba không bọc <p>: đoạn ngăn bằng <br><br>,
+        còn <br> đơn là xuống dòng trong cùng một đoạn (đã xác minh
+        trên HTML thật chương 40755363 ngày 2026-12-18). Giữ dòng
+        rỗng làm mốc để _clean_chapter_lines gộp các dòng <br> đơn
+        lại thành một đoạn, thay vì gộp cả trang thành một cục rồi
+        cắt theo dấu "。" (cách cũ dính header vào câu đầu tiên).
+        """
+        block_tags = {
+            "p", "div", "h1", "h2", "h3", "h4", "h5", "h6",
+            "li", "tr", "blockquote", "section", "article", "main",
+        }
+        parts: list[str] = []
+
+        def walk(node: Node) -> None:
+            if node.tag in SKIP_TEXT_TAGS:
+                return
+            if node.tag == "br":
+                parts.append("\n")
+                return
+            if node.tag == "hr":
+                parts.append("\n\n")
+                return
+            if node.tag in block_tags:
+                parts.append("\n")
+            for child in node.children:
+                if isinstance(child, str):
+                    # Xuống dòng trong source HTML chỉ là format, không
+                    # phải ranh giới đoạn; chỉ <br>/thẻ block mới tính.
+                    # Không gộp ở đây thì "<br />\n&emsp;" thành dòng
+                    # rỗng và đoạn bị tách đôi oan.
+                    parts.append(re.sub(r"\s+", " ", child))
+                else:
+                    walk(child)
+            if node.tag in block_tags:
+                parts.append("\n")
+
+        walk(self)
+        collapsed: list[str] = []
+        for raw in "".join(parts).splitlines():
+            line = normalize_space(raw)
+            if line:
+                collapsed.append(line)
+            elif collapsed and collapsed[-1]:
+                # Nhiều <br>/thẻ block kề nhau chỉ tính một ranh giới đoạn.
+                collapsed.append("")
+        while collapsed and not collapsed[-1]:
+            collapsed.pop()
+        return collapsed
 
     def find_all(self, tag: Optional[str] = None) -> Iterable[Node]:
         for child in self.children:
@@ -487,6 +546,166 @@ def parse_directory_html(html: str, book_id: str) -> list[ShubaChapterLink]:
 
 _NAV_TEXTS = {"上一章", "下一章", "目录", "书签", "返回目录", "加入书签"}
 
+# Dòng chỉ gồm các nút điều hướng/cài đặt của trang đọc truyện.
+_TOOLBAR_WORDS = {
+    "书页", "收藏", "目录", "设置", "白天", "黑夜", "护眼", "字体",
+    "上一章", "下一章", "书签", "加入书签", "返回目录", "投推荐票",
+}
+_FOOTER_MARKERS = (
+    "版权所有", "请记住本站", "最新网址", "69书吧提醒", "Copyright",
+)
+_META_LINE_RE = re.compile(r"\d{4}-\d{2}-\d{2}\s*作者[:：]")
+_CONTENT_HINT_RE = re.compile(
+    r"(txtnav|chapter[-_]?content|read[-_]?content|showtxt|booktxt|nr1|content)",
+    re.IGNORECASE,
+)
+
+
+def _is_boilerplate_line(line: str, title: str) -> bool:
+    """Dòng header/breadcrumb/toolbar/meta quanh thân chương, không phải truyện."""
+    if line in _NAV_TEXTS:
+        return True
+    if title and line == title:
+        return True
+    # <title> của trang: "Tên truyện-Tiêu đề chương-69书吧"
+    if title and title in line and "69书吧" in line:
+        return True
+    # Breadcrumb: 首页 > Thể loại > Tên truyện > Tiêu đề chương
+    if line.startswith("首页") and ">" in line:
+        return True
+    # Dòng meta ngay dưới tiêu đề: 2025-12-10 作者：...
+    if _META_LINE_RE.search(line):
+        return True
+    # Toolbar: 书页 收藏 目录 设置 白天 (chỉ gồm từ điều hướng).
+    # Link nav kề nhau không có khoảng trắng thành "上一章目录下一章"
+    # nên kiểm tra cả dạng dính liền: bóc hết từ điều hướng còn rỗng.
+    words = line.split()
+    if words and all(word in _TOOLBAR_WORDS for word in words):
+        return True
+    rest = line.replace(" ", "")
+    for word in sorted(_TOOLBAR_WORDS, key=len, reverse=True):
+        rest = rest.replace(word, "")
+    return bool(line and not rest)
+
+
+def _join_paragraph_lines(current: str, line: str) -> str:
+    """Gộp hai dòng ngăn bởi <br> đơn trong cùng một đoạn.
+
+    Tiếng Trung không cần khoảng trắng khi nối dòng; chỉ chèn khi
+    ranh giới là chữ/dấu ASCII để không dính từ tiếng Anh/số.
+    """
+    if not current:
+        return line
+    prev, nxt = current[-1], line[0]
+    if (
+        prev.isascii()
+        and (prev.isalnum() or prev in ",.;:!?%)]")
+        and (nxt.isalnum() or nxt in "\"'([")
+    ):
+        return f"{current} {line}"
+    return current + line
+
+
+def _clean_chapter_lines(lines: list[str], title: str) -> list[str]:
+    """Bỏ boilerplate ở đầu/cuối, giữ nguyên các đoạn truyện ở giữa.
+
+    Dòng rỗng "" (từ <br><br> hoặc thẻ block kề nhau) là ranh giới
+    đoạn; các dòng liên tiếp không có dòng rỗng ở giữa thuộc cùng
+    một đoạn và được gộp lại.
+    """
+    # Neo điểm bắt đầu: dòng neo cuối cùng trong 20 dòng có chữ đầu
+    # tiên (title trang, breadcrumb, h1, meta, tiêu đề lặp lại).
+    # Không neo theo toolbar/nav vì chương ngắn thì nav cuối chương
+    # cũng nằm trong 20 dòng đầu, neo theo nó sẽ cắt mất cả chương;
+    # toolbar/nav được lọc riêng từng dòng ở vòng dưới.
+    start = 0
+    seen = 0
+    for i, line in enumerate(lines):
+        if not line:
+            continue
+        seen += 1
+        if seen > 20:
+            break
+        if (
+            (title and line == title)
+            or (title and title in line and "69书吧" in line)
+            or (line.startswith("首页") and ">" in line)
+            or _META_LINE_RE.search(line)
+        ):
+            start = i + 1
+
+    paragraphs: list[str] = []
+    current = ""
+
+    def flush() -> None:
+        nonlocal current
+        if len(current) >= 2:
+            paragraphs.append(current)
+        current = ""
+
+    for line in lines[start:]:
+        if not line:
+            flush()
+            continue
+        if any(marker in line for marker in _FOOTER_MARKERS):
+            flush()
+            break
+        if line in _NAV_TEXTS or _is_boilerplate_line(line, title):
+            flush()
+            continue
+        text = re.sub(r"[（(]本章完[）)]\s*$", "", line).strip()
+        if not text:
+            flush()
+            continue
+        current = _join_paragraph_lines(current, text)
+    flush()
+    return paragraphs
+
+
+def _chapter_container(root: Node, title: str) -> Node:
+    """Container chứa thân chương, không tìm thấy thì cả trang.
+
+    Trên trang chương 69shuba (xác minh từ HTML thật chương
+    40755363 ngày 2026-12-18) container là <div class="txtnav">:
+    breadcrumb (h3.mytitle > div.bread), toolbar (div.tools) và
+    nav cuối chương (div.page1) đều nằm ngoài nó; bên trong còn
+    h1, div.txtinfo, tiêu đề lặp lại và các div quảng cáo chỉ chứa
+    script (txtright/contentadv/bottom-ad) phải lọc tiếp ở
+    _clean_chapter_lines. Ưu tiên đúng txtnav trước, heuristic
+    id/class chỉ là dự phòng khi site đổi template.
+    """
+
+    def pick(candidates: list[Node]) -> Node:
+        # Ưu tiên container chứa tiêu đề chương; trong số đó lấy cái
+        # gọn nhất mà vẫn chứa gần hết nội dung, tránh wrapper ôm menu.
+        with_title = [n for n in candidates if title and title in n.text()] or candidates
+        longest = max(len(n.text()) for n in with_title)
+        snug = [n for n in with_title if len(n.text()) >= longest * 0.8]
+        return min(snug, key=lambda n: len(n.text()))
+
+    exact = [
+        node
+        for node in root.find_all()
+        if node.tag == "div"
+        and "txtnav" in node.attrs.get("class", "").split()
+        and len(node.text()) >= 50
+    ]
+    if exact:
+        return pick(exact)
+
+    candidates: list[Node] = []
+    for node in root.find_all():
+        if node.tag not in ("div", "section", "article", "main"):
+            continue
+        ident = f"{node.attrs.get('id', '')} {node.attrs.get('class', '')}"
+        if not _CONTENT_HINT_RE.search(ident):
+            continue
+        if len(node.text()) >= 50:
+            candidates.append(node)
+    if not candidates:
+        return root
+    return pick(candidates)
+
 
 def parse_chapter_html(html: str, book_id: str, chapter_id: str) -> ShubaChapter:
     """Nội dung 1 chương từ /txt/{book_id}/{chapter_id}, đã strip quảng cáo."""
@@ -510,23 +729,16 @@ def parse_chapter_html(html: str, book_id: str, chapter_id: str) -> ShubaChapter
         m = re.search(rf"/txt/{re.escape(book_id)}/(\d+)", url)
         return m.group(1) if m else None
 
-    paragraphs: list[str] = []
-    for p in root.find_all("p"):
-        text = p.text()
-        text = re.sub(r"[（(]本章完[）)]\s*$", "", text).strip()
-        if len(text) < 2 or text == title or text in _NAV_TEXTS:
-            continue
-        if re.match(r"\d{4}-\d{2}-\d{2}\s*作者[:：]", text):
-            continue  # dòng meta ngày/tác giả ngay dưới tiêu đề
-        paragraphs.append(text)
+    # Chỉ lấy text trong container chương (div.txtnav), tách đoạn
+    # theo <br><br>/<p> và gộp dòng <br> đơn,
+    # rồi cắt boilerplate quanh nó. Cách cũ quét mọi <p> trong trang,
+    # và khi không có <p> thì cắt root.text() theo dấu "。" nên header,
+    # breadcrumb, toolbar, tiêu đề và meta dính vào câu đầu tiên.
+    container = _chapter_container(root, title)
+    paragraphs = _clean_chapter_lines(container.lines(), title)
 
-    if not paragraphs:
-        # Fallback: thân chương không bọc <p> thì tách theo dòng text thô.
-        lines = [normalize_space(line) for line in root.text().split("。")]
-        paragraphs = [
-            line + "。" for line in lines
-            if len(line) >= 10 and line != title and line not in _NAV_TEXTS
-        ]
+    if not paragraphs and container is not root:
+        paragraphs = _clean_chapter_lines(root.lines(), title)
 
     return {
         "book_id": book_id,

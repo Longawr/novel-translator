@@ -124,7 +124,7 @@ export function ProjectModal({ open, editingProject, onClose, onSaved }: Props) 
               rows={3}
               value={stylePrompt}
               onChange={(e) => setStylePrompt(e.target.value)}
-              placeholder="Để trống hoặc chạy 'Phân tích tự động' sau khi import chương..."
+              placeholder="Để trống hoặc chạy 'Chuẩn bị văn phong & từ điển' trước khi dịch chương đầu..."
               className={INPUT_CLASS}
             />
           </div>

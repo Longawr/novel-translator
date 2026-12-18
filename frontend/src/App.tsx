@@ -23,7 +23,7 @@ import { AlertBanner } from "./components/ui/AlertBanner";
 import { ConfirmDialog } from "./components/ui/ConfirmDialog";
 import { useBatchTranslation } from "./hooks/useBatchTranslation";
 import type { ChapterSummary, Project, RuntimeSettings } from "./types";
-import { getActiveProfile, isProfileReady } from "./utils/provider";
+import { isEndpointReady, isProfileReady } from "./utils/provider";
 
 type ActiveTab = "chapters" | "editor" | "glossary";
 
@@ -49,15 +49,21 @@ export default function App() {
   const [deleteTarget, setDeleteTarget] = useState<Project | null>(null);
 
   const selectedProject = projects.find((p) => p.id === selectedProjectId) ?? null;
-  const activeProfile = getActiveProfile(settings);
-  const activeApiReady = activeProfile ? isProfileReady(activeProfile) : false;
+  const activeApiReady = (settings?.api_profiles ?? []).some((p) => isProfileReady(p));
 
   const translateStep = settings?.workflow?.translate;
-  const translateProfile = translateStep?.profile_id
-    ? (settings?.api_profiles ?? []).find((p) => p.id === translateStep.profile_id) ?? null
-    : null;
+  const legacyTranslateProfile =
+    !translateStep?.provider && translateStep?.profile_id
+      ? (settings?.api_profiles ?? []).find((p) => p.id === translateStep.profile_id) ?? null
+      : null;
+  const translateProvider = translateStep?.provider || legacyTranslateProfile?.provider || "";
+  const translateBaseUrl = translateStep?.provider
+    ? translateStep.base_url
+    : (legacyTranslateProfile?.base_url ?? "");
   const workflowTranslateReady = Boolean(
-    translateProfile && isProfileReady(translateProfile) && translateStep?.model_name?.trim(),
+    translateProvider &&
+      isEndpointReady(settings?.api_profiles ?? [], translateProvider, translateBaseUrl) &&
+      translateStep?.model_name?.trim(),
   );
 
   const openSettings = (tab: SettingsTab) => {
@@ -388,6 +394,20 @@ export default function App() {
                 </button>
                 <button
                   type="button"
+                  onClick={() => {
+                    if (activeTab === "glossary") return;
+                    guardUnsavedEditor(() => setActiveTab("glossary"));
+                  }}
+                  className={`inline-flex items-center gap-1.5 rounded-md px-3 py-1.5 transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-sky-500 ${
+                    activeTab === "glossary"
+                      ? "bg-slate-800 text-white"
+                      : "text-slate-400 hover:text-slate-200"
+                  }`}
+                >
+                  <BookText className="h-3.5 w-3.5" /> Từ điển & Văn phong
+                </button>
+                <button
+                  type="button"
                   disabled={!selectedChapterId && chapters.length === 0}
                   onClick={() => {
                     if (activeTab === "editor") return;
@@ -406,20 +426,6 @@ export default function App() {
                   {activeTab === "editor" && editorDirty && (
                     <span className="text-amber-400">*</span>
                   )}
-                </button>
-                <button
-                  type="button"
-                  onClick={() => {
-                    if (activeTab === "glossary") return;
-                    guardUnsavedEditor(() => setActiveTab("glossary"));
-                  }}
-                  className={`inline-flex items-center gap-1.5 rounded-md px-3 py-1.5 transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-sky-500 ${
-                    activeTab === "glossary"
-                      ? "bg-slate-800 text-white"
-                      : "text-slate-400 hover:text-slate-200"
-                  }`}
-                >
-                  <BookText className="h-3.5 w-3.5" /> Từ điển & Văn phong
                 </button>
               </div>
             </header>
@@ -452,7 +458,6 @@ export default function App() {
                   project={selectedProject}
                   chapters={chapters}
                   loadingChapters={loadingChapters}
-                  defaultRunPolish={settings?.workflow?.polish?.enabled ?? false}
                   maxConcurrency={settings?.max_concurrency ?? 3}
                   batchProgress={batchProgress}
                   batchError={batchError}
@@ -461,6 +466,7 @@ export default function App() {
                   onCancelBatch={cancelBatch}
                   onDismissBatchStatus={dismissBatchStatus}
                   onRefreshChapters={loadChapters}
+                  onProjectUpdated={loadProjects}
                   onOpenChapter={(cid) => {
                     setSelectedChapterId(cid);
                     setActiveTab("editor");
@@ -472,7 +478,6 @@ export default function App() {
                   projectId={selectedProject.id}
                   chapterId={selectedChapterId}
                   chapters={chapters}
-                  defaultRunPolish={settings?.workflow?.polish?.enabled ?? false}
                   dictVersion={dictVersion}
                   onSelectChapter={(cid) => setSelectedChapterId(cid)}
                   onBackToList={() => setActiveTab("chapters")}
@@ -486,6 +491,7 @@ export default function App() {
                   project={selectedProject}
                   chapterCount={chapters.length}
                   onProjectUpdated={loadProjects}
+                  onGoToChapters={() => setActiveTab("chapters")}
                 />
               )}
             </div>

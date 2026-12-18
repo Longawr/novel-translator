@@ -32,7 +32,6 @@ interface Props {
   project: Project;
   chapters: ChapterSummary[];
   loadingChapters?: boolean;
-  defaultRunPolish?: boolean;
   maxConcurrency?: number;
   batchProgress: BatchProgressState | null;
   batchError: string;
@@ -43,11 +42,11 @@ interface Props {
     chapter_ids?: number[];
     use_rolling_summary: boolean;
     overwrite_done: boolean;
-    run_polish: boolean;
   }) => Promise<void>;
   onCancelBatch: () => Promise<void>;
   onDismissBatchStatus: () => void;
   onRefreshChapters: () => Promise<void>;
+  onProjectUpdated?: () => Promise<void>;
   onOpenChapter: (chapterId: number) => void;
 }
 
@@ -57,7 +56,6 @@ export function ChapterListView({
   project,
   chapters,
   loadingChapters = false,
-  defaultRunPolish = false,
   maxConcurrency = 3,
   batchProgress,
   batchError,
@@ -66,6 +64,7 @@ export function ChapterListView({
   onCancelBatch,
   onDismissBatchStatus,
   onRefreshChapters,
+  onProjectUpdated,
   onOpenChapter,
 }: Props) {
   const [importModalOpen, setImportModalOpen] = useState(false);
@@ -84,18 +83,14 @@ export function ChapterListView({
   const [error, setError] = useState("");
   const [notice, setNotice] = useState("");
   const [contextWarning, setContextWarning] = useState("");
+  const [bootstrapping, setBootstrapping] = useState(false);
 
   const [startIdx, setStartIdx] = useState(1);
   const [endIdx, setEndIdx] = useState(10);
   const [overwriteDone, setOverwriteDone] = useState(false);
-  const [runPolish, setRunPolish] = useState(defaultRunPolish);
 
   const [statusFilter, setStatusFilter] = useState<StatusFilter>("all");
   const [search, setSearch] = useState("");
-
-  useEffect(() => {
-    setRunPolish(defaultRunPolish);
-  }, [defaultRunPolish]);
 
   useEffect(() => {
     setError("");
@@ -198,7 +193,6 @@ export function ChapterListView({
         chapter_ids: Array.from(selectedIds),
         use_rolling_summary: useRollingSummary,
         overwrite_done: overwriteDone,
-        run_polish: runPolish,
       });
     } else {
       await onStartBatch({
@@ -206,7 +200,6 @@ export function ChapterListView({
         end_index: Math.max(startIdx, endIdx),
         use_rolling_summary: useRollingSummary,
         overwrite_done: overwriteDone,
-        run_polish: runPolish,
       });
     }
   };
@@ -215,7 +208,7 @@ export function ChapterListView({
     setError("");
     setTranslatingId(chapterId);
     try {
-      const res = await api.translateChapter(chapterId, true, runPolish);
+      const res = await api.translateChapter(chapterId, true);
       if (res.status === "error" && res.error_message) {
         setError(res.error_message);
       }
@@ -244,6 +237,34 @@ export function ChapterListView({
       setError(err instanceof Error ? err.message : "Lỗi xóa chương.");
     } finally {
       setDeleting(false);
+    }
+  };
+
+  const hasStylePrompt = Boolean(project.style_prompt.trim());
+  const hasTranslatedChapter = useMemo(
+    () => chapters.some((ch) => ch.status === "done"),
+    [chapters],
+  );
+
+  const handleQuickBootstrap = async () => {
+    if (chapters.length === 0 || bootstrapping) return;
+    const sampleCount = Math.min(3, chapters.length);
+    setBootstrapping(true);
+    setError("");
+    setNotice("");
+    try {
+      const res = await api.bootstrapStoryBible(project.id, {
+        sample_chapters: sampleCount,
+        overwrite_style: true,
+      });
+      await onProjectUpdated?.();
+      setNotice(
+        `Đã đọc ${sampleCount} chương đầu: tạo hướng dẫn văn phong và nạp ${res.entities_found} thực thể vào tab Từ điển & Văn phong.`,
+      );
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Lỗi chuẩn bị văn phong & từ điển.");
+    } finally {
+      setBootstrapping(false);
     }
   };
 
@@ -574,6 +595,33 @@ export function ChapterListView({
         </div>
 
         {/* Row 2: Batch Translate & Selection Controls */}
+        {chapters.length >= 2 && !hasStylePrompt && !hasTranslatedChapter && (
+          <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-sky-800/60 bg-sky-950/30 px-3 py-2 text-xs">
+            <div className="flex items-start gap-2 text-slate-300">
+              <Sparkles className="mt-0.5 h-3.5 w-3.5 shrink-0 text-sky-400" />
+              <span>
+                <strong className="text-sky-300">Chuẩn bị trước khi dịch chương đầu tiên</strong>{" "}
+                (tùy chọn): Bấm để xem/chỉnh trước văn phong &amp; từ điển từ{" "}
+                {Math.min(3, chapters.length)} chương đầu, hoặc hệ thống sẽ tự chạy bước này khi
+                bạn bấm dịch chương 1.
+              </span>
+            </div>
+            <button
+              type="button"
+              disabled={bootstrapping || batchProgress?.running}
+              onClick={() => void handleQuickBootstrap()}
+              className={BTN_PRIMARY}
+            >
+              {bootstrapping ? (
+                <Loader2 className="h-3.5 w-3.5 animate-spin" />
+              ) : (
+                <Sparkles className="h-3.5 w-3.5" />
+              )}
+              {bootstrapping ? "Đang chuẩn bị..." : "Chuẩn bị văn phong & từ điển"}
+            </button>
+          </div>
+        )}
+
         {chapters.length > 0 && (
           <div className="flex flex-wrap items-center justify-between gap-3 border-t border-slate-800/80 pt-3 text-xs">
           <div className="flex flex-wrap items-center gap-2.5">
@@ -702,15 +750,6 @@ export function ChapterListView({
               />
               Dịch lại chương đã xong
             </label>
-            <label className="flex cursor-pointer items-center gap-1.5 text-slate-300">
-              <input
-                type="checkbox"
-                checked={runPolish}
-                onChange={(e) => setRunPolish(e.target.checked)}
-                className="rounded border-slate-600 bg-slate-950 text-sky-500 focus-visible:ring-2 focus-visible:ring-sky-500"
-              />
-              Chuốt văn phong (Pass 3)
-            </label>
           </div>
 
           <div className="flex flex-wrap items-center gap-2">
@@ -833,8 +872,41 @@ export function ChapterListView({
               </tr>
             ) : chapters.length === 0 ? (
               <tr>
-                <td colSpan={6} className="px-4 py-16 text-center text-sm text-slate-400">
-                  Chưa có chương nào trong truyện này.
+                <td colSpan={6} className="px-4 py-14 text-center text-sm text-slate-400">
+                  <div className="mx-auto max-w-xl space-y-3">
+                    <p className="text-slate-300">Chưa có chương nào trong truyện này.</p>
+                    <div className="rounded-xl border border-slate-800 bg-slate-900/80 p-3.5 text-left text-xs leading-5 text-slate-300">
+                      <div className="mb-1 font-medium text-sky-300">
+                        Nên chuẩn bị bao nhiêu để bắt đầu dịch?
+                      </div>
+                      <ul className="list-disc space-y-1 pl-4 text-slate-400">
+                        <li>
+                          <strong className="text-slate-200">Tối thiểu kỹ thuật:</strong> 1 chương
+                          (dịch thẳng không cần chuẩn bị văn phong; đoạn dưới 30 ký tự sẽ bị bỏ qua
+                          khi tách từ file TXT/EPUB).
+                        </li>
+                        <li>
+                          <strong className="text-slate-200">Khuyên dùng:</strong> từ{" "}
+                          <strong className="text-slate-200">2 – 3 chương đầu</strong> (tốt nhất
+                          3 chương, khoảng{" "}
+                          <strong className="text-slate-200">6.000 – 9.000 ký tự</strong> tiếng
+                          Trung) để hệ thống tự chạy bước{" "}
+                          <strong className="text-slate-200">Chuẩn bị văn phong &amp; từ điển</strong>{" "}
+                          khi dịch chương đầu tiên (hoặc bấm chuẩn bị trước để kiểm tra từ điển).
+                        </li>
+                      </ul>
+                    </div>
+                    <div>
+                      <button
+                        type="button"
+                        onClick={() => setImportModalOpen(true)}
+                        className={BTN_PRIMARY}
+                      >
+                        <FileUp className="h-3.5 w-3.5" />
+                        Thêm chương ngay
+                      </button>
+                    </div>
+                  </div>
                 </td>
               </tr>
             ) : filteredChapters.length === 0 ? (

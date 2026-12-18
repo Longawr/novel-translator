@@ -9,14 +9,17 @@ import {
   Plus,
   Trash2,
   Wifi,
+  X,
 } from "lucide-react";
 import { api } from "../../api/client";
 import type { ApiProfile, RuntimeSettings } from "../../types";
 import {
   PROVIDER_OPTIONS,
+  buildWorkflowProviderOptions,
   getProviderLabel,
   isLocalEndpoint,
   isProfileReady,
+  saveCachedModelsForEndpoint,
 } from "../../utils/provider";
 import { AlertBanner } from "../ui/AlertBanner";
 import { BTN_PRIMARY, BTN_SECONDARY, INPUT_CLASS } from "../ui/styles";
@@ -29,14 +32,6 @@ interface Props {
 interface TestResult {
   ok: boolean;
   message: string;
-}
-
-function makeProfileId(seed: string): string {
-  const slug = seed
-    .toLowerCase()
-    .replace(/[^a-z0-9]+/g, "-")
-    .replace(/^-|-$/g, "");
-  return `${slug || "key"}-${Date.now().toString(36)}`;
 }
 
 export function ApiKeyTab({ settings, onSettingsUpdated }: Props) {
@@ -52,11 +47,12 @@ export function ApiKeyTab({ settings, onSettingsUpdated }: Props) {
   const [newBaseUrl, setNewBaseUrl] = useState("");
   const [newApiKey, setNewApiKey] = useState("");
   const [showNewKey, setShowNewKey] = useState(false);
-  const [setActiveOnAdd, setSetActiveOnAdd] = useState(true);
+  const [setActiveOnAdd, setSetActiveOnAdd] = useState(false);
   const [testingDraft, setTestingDraft] = useState(false);
   const [draftTest, setDraftTest] = useState<TestResult | null>(null);
 
   const profiles = settings?.api_profiles ?? [];
+  const poolSummaries = buildWorkflowProviderOptions(profiles).filter((opt) => opt.readyCount > 0);
   const selectedOption =
     PROVIDER_OPTIONS.find((o) => o.id === optionId) ?? PROVIDER_OPTIONS[0];
   const isDraftLocal =
@@ -158,31 +154,11 @@ export function ApiKeyTab({ settings, onSettingsUpdated }: Props) {
     setDraftTest(null);
   };
 
-  const handleTestDraft = async () => {
-    setTestingDraft(true);
-    setDraftTest(null);
-    setError("");
-    try {
-      const res = await api.testApiConnection({
-        provider: selectedOption.provider,
-        base_url: selectedOption.needsUrl ? newBaseUrl.trim() : "",
-        api_key: newApiKey.trim(),
-      });
-      setDraftTest(res);
-    } catch (err) {
-      setDraftTest({
-        ok: false,
-        message: err instanceof Error ? err.message : "Lỗi kiểm tra kết nối",
-      });
-    } finally {
-      setTestingDraft(false);
-    }
-  };
-
   const handleAddSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     setError("");
     setNotice("");
+    setDraftTest(null);
 
     if (selectedOption.needsUrl && !newBaseUrl.trim()) {
       setError("Vui lòng nhập Base URL.");
@@ -195,27 +171,35 @@ export function ApiKeyTab({ settings, onSettingsUpdated }: Props) {
 
     const effectiveUrl = selectedOption.needsUrl ? newBaseUrl.trim() : "";
     const rowLabel = getProviderLabel(selectedOption.provider, effectiveUrl);
-    const createdId = makeProfileId(selectedOption.id);
-    const makeActive = setActiveOnAdd || profiles.length === 0;
 
-    const nextProfiles = [
-      ...profiles.map((p) => toPayloadItem(p, makeActive ? false : p.is_default)),
-      {
-        id: createdId,
-        name: rowLabel,
+    setTestingDraft(true);
+    try {
+      const res = await api.verifyAndAddApiKey({
         provider: selectedOption.provider,
         base_url: effectiveUrl,
         api_key: newApiKey.trim(),
-        is_default: makeActive,
-      },
-    ];
-
-    const updated = await persistProfiles(nextProfiles);
-    if (updated) {
+        name: rowLabel,
+        is_default: setActiveOnAdd,
+      });
+      if (!res.ok || !res.settings) {
+        setDraftTest({ ok: false, message: res.message });
+        return;
+      }
+      if (res.models.length > 0) {
+        saveCachedModelsForEndpoint(selectedOption.provider, effectiveUrl, res.models);
+      }
+      onSettingsUpdated(res.settings);
       setNewApiKey("");
       setDraftTest(null);
       setShowAddForm(false);
-      setNotice(`Đã thêm API key ${rowLabel}.`);
+      setNotice(`${res.message} (${rowLabel})`);
+    } catch (err) {
+      setDraftTest({
+        ok: false,
+        message: err instanceof Error ? err.message : "Lỗi kiểm tra và thêm API key",
+      });
+    } finally {
+      setTestingDraft(false);
     }
   };
 
@@ -225,9 +209,27 @@ export function ApiKeyTab({ settings, onSettingsUpdated }: Props) {
       <AlertBanner variant="success" message={notice} onDismiss={() => setNotice("")} />
 
       <p className="text-xs text-slate-400">
-        Mỗi dòng là 1 API key. Nếu key được chọn trong Workflow gặp lỗi quota/rate-limit, hệ thống
-        tự dự phòng sang các key khác cùng provider và endpoint.
+        Chọn provider và nhập API key; hệ thống sẽ kiểm tra tính hợp lệ rồi tự động thêm vào pool
+        của provider đó. Workflow chỉ cần chọn Provider + Model và sẽ tự xoay vòng mọi key trong
+        pool.
       </p>
+
+      {poolSummaries.length > 0 && (
+        <div className="flex flex-wrap items-center gap-1.5 text-[11px]">
+          <span className="text-slate-400">Pool sẵn sàng:</span>
+          {poolSummaries.map((pool) => (
+            <span
+              key={pool.key}
+              className="rounded-md border border-slate-800 bg-slate-900 px-2 py-0.5 text-slate-200"
+            >
+              {pool.label}:{" "}
+              <strong className="text-sky-300">
+                {pool.isLocal && pool.readyCount === 0 ? "Local" : `${pool.readyCount} key`}
+              </strong>
+            </span>
+          ))}
+        </div>
+      )}
 
       <section aria-label="Danh sách API Key">
         <div className="mb-2 flex items-center justify-between">
@@ -355,16 +357,32 @@ export function ApiKeyTab({ settings, onSettingsUpdated }: Props) {
                       <tr className="bg-slate-950/90">
                         <td colSpan={4} className="px-3 py-1.5">
                           <div
-                            className={`flex items-center gap-1.5 text-xs ${
+                            className={`flex items-center justify-between gap-2 text-xs ${
                               testRes.ok ? "text-emerald-300" : "text-red-300"
                             }`}
                           >
-                            {testRes.ok ? (
-                              <CheckCircle2 className="h-3.5 w-3.5 shrink-0" />
-                            ) : (
-                              <AlertCircle className="h-3.5 w-3.5 shrink-0" />
-                            )}
-                            <span className="break-all">{testRes.message}</span>
+                            <div className="flex items-center gap-1.5">
+                              {testRes.ok ? (
+                                <CheckCircle2 className="h-3.5 w-3.5 shrink-0" />
+                              ) : (
+                                <AlertCircle className="h-3.5 w-3.5 shrink-0" />
+                              )}
+                              <span className="break-all">{testRes.message}</span>
+                            </div>
+                            <button
+                              type="button"
+                              aria-label="Đóng thông báo kiểm tra kết nối"
+                              onClick={() =>
+                                setRowTests((prev) => {
+                                  const next = { ...prev };
+                                  delete next[p.id];
+                                  return next;
+                                })
+                              }
+                              className="shrink-0 rounded p-0.5 opacity-70 transition-opacity hover:opacity-100 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-sky-500"
+                            >
+                              <X className="h-3.5 w-3.5" />
+                            </button>
                           </div>
                         </td>
                       </tr>
@@ -472,26 +490,13 @@ export function ApiKeyTab({ settings, onSettingsUpdated }: Props) {
                 onChange={(e) => setSetActiveOnAdd(e.target.checked)}
                 className="h-4 w-4 rounded border-slate-600 bg-slate-950 text-sky-500 focus-visible:ring-2 focus-visible:ring-sky-500"
               />
-              Đặt làm API key mặc định sau khi thêm
+              Ưu tiên dùng trước trong pool của provider
             </label>
 
             <div className="flex items-center gap-2">
               <button
                 type="button"
                 disabled={testingDraft}
-                onClick={() => void handleTestDraft()}
-                className={BTN_SECONDARY}
-              >
-                {testingDraft ? (
-                  <Loader2 className="h-3.5 w-3.5 animate-spin" />
-                ) : (
-                  <Wifi className="h-3.5 w-3.5" />
-                )}
-                Test kết nối
-              </button>
-
-              <button
-                type="button"
                 onClick={() => {
                   setShowAddForm(false);
                   setDraftTest(null);
@@ -502,9 +507,13 @@ export function ApiKeyTab({ settings, onSettingsUpdated }: Props) {
                 Hủy
               </button>
 
-              <button type="submit" disabled={savingList} className={BTN_PRIMARY}>
-                <Plus className="h-3.5 w-3.5" />
-                {savingList ? "Đang lưu..." : "Lưu key"}
+              <button type="submit" disabled={testingDraft || savingList} className={BTN_PRIMARY}>
+                {testingDraft ? (
+                  <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                ) : (
+                  <Plus className="h-3.5 w-3.5" />
+                )}
+                {testingDraft ? "Đang kiểm tra..." : "Kiểm tra & Thêm vào pool"}
               </button>
             </div>
           </div>
